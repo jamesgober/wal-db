@@ -371,8 +371,11 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     }
 }
 
-/// A no-op: a directory cannot be flushed through the standard library on
-/// Windows, and NTFS commits its metadata changes through its own journal.
+/// A no-op on Windows. NTFS writes name changes to its own journal and puts
+/// the journal on disk in its own time, so a file created, renamed, or removed
+/// is not durable the moment the call returns. Nothing may rest on such a
+/// change alone: whatever has to survive a power loss is carried by the flush
+/// of a file (see `SegmentedStore::truncate`).
 #[cfg(not(unix))]
 pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     Ok(())

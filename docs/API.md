@@ -521,7 +521,9 @@ pub fn truncate_after(&self, lsn: Lsn) -> Result<()>
 Drop every record after the one at `lsn`, keeping the log up to and including it
 — the durable building block of compaction. The record at `lsn` becomes the new
 last record, the next append lands right after it, and the truncation is made
-durable before returning.
+durable before returning. On a segmented log the cut is carried by a flushed
+change of length in the segment it lands in, never by the removal of a file
+alone, so it holds on platforms where a directory cannot be flushed.
 
 **Exclusive access.** This mutates the log's end, so it must **not** run
 concurrently with [`append`](#walappend), [`sync`](#walsync), or another

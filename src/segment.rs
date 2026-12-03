@@ -289,6 +289,19 @@ impl SegmentedStore {
         }
     }
 
+    /// Remove segment `index`'s file and mark the directory for a flush.
+    fn remove_segment(&self, index: u64) -> Result<()> {
+        // Drop our handle before unlinking — Windows refuses to remove a
+        // file that still has an open handle.
+        let _ = self.write_map().remove(&index);
+        fs::remove_file(self.dir.join(segment_name(index)))
+            .map_err(|e| WalError::io("removing a truncated segment", e))?;
+        self.dir_dirty.store(true, Ordering::Release);
+        #[cfg(test)]
+        steps::note(steps::Step::Removed(index));
+        Ok(())
+    }
+
     /// Durably record `head` so a later open resumes from the same boundary.
     ///
     /// The marker is checksummed (`[head: u64][crc32c(head): u32]`) so a torn
@@ -463,33 +476,56 @@ impl WalStore for SegmentedStore {
         let last_local = len % self.segment_size;
 
         // Walk the directory so segments not currently open are handled too.
+        let mut later: Vec<u64> = Vec::new();
+        let mut at_cut = false;
         let entries =
             fs::read_dir(&self.dir).map_err(|e| WalError::io("reading the log directory", e))?;
         for entry in entries {
             let entry = entry.map_err(|e| WalError::io("reading the log directory", e))?;
-            let Some(index) = parse_segment_name(&entry.file_name()) else {
-                continue;
-            };
-            // A segment that would keep no bytes is removed, not emptied: an
-            // emptied file whose shrink a power loss undid would bring the
-            // dropped records back at the very offset they had.
-            let remove = index > last_index || (index == last_index && last_local == 0);
-            if remove {
-                // Drop our handle before unlinking — Windows refuses to remove a
-                // file that still has an open handle.
-                let _ = self.write_map().remove(&index);
-                fs::remove_file(entry.path())
-                    .map_err(|e| WalError::io("removing a truncated segment", e))?;
-                self.dir_dirty.store(true, Ordering::Release);
-            } else if index == last_index {
-                // Straddles the new end: shrink it and flush the shrink now.
-                let segment = self.segment_for_write(index)?;
-                segment
-                    .file
-                    .set_len(last_local)
-                    .map_err(|e| WalError::io("truncating a log segment", e))?;
-                durable_sync(&segment.file)
-                    .map_err(|e| WalError::io("flushing a truncated segment", e))?;
+            match parse_segment_name(&entry.file_name()) {
+                Some(index) if index > last_index => later.push(index),
+                Some(index) if index == last_index => at_cut = true,
+                _ => {}
+            }
+        }
+
+        // Segments wholly past the cut go first, the highest first, and their
+        // removal is flushed before the cut is made. A crash part-way leaves
+        // a log that ends on a whole segment somewhere between its old end
+        // and the cut; it never leaves the cut made with records still in a
+        // file after it.
+        later.sort_unstable_by(|a, b| b.cmp(a));
+        let removed_later = !later.is_empty();
+        for index in later {
+            self.remove_segment(index)?;
+        }
+        if removed_later {
+            flush_dir_if_dirty(&self.dir_dirty, &self.dir)?;
+            #[cfg(test)]
+            steps::note(steps::Step::DirectoryFlushed);
+        }
+
+        // The cut itself is a change of length in the segment it lands in,
+        // flushed at once. That holds when the cut is on a segment boundary
+        // too: the segment that starts there is emptied and flushed before it
+        // is removed. Removing a file is a change to the directory, which not
+        // every platform lets us flush (`sync_dir`), so the removal alone
+        // would leave the dropped records one power loss away from coming
+        // back at the very offsets they had. An empty file that comes back
+        // is harmless: the log ends where it starts.
+        if at_cut {
+            let segment = self.segment_for_write(last_index)?;
+            segment
+                .file
+                .set_len(last_local)
+                .map_err(|e| WalError::io("truncating a log segment", e))?;
+            durable_sync(&segment.file)
+                .map_err(|e| WalError::io("flushing a truncated segment", e))?;
+            #[cfg(test)]
+            steps::note(steps::Step::CutFlushed(last_index, last_local));
+            drop(segment);
+            if last_local == 0 {
+                self.remove_segment(last_index)?;
             }
         }
 
@@ -588,10 +624,113 @@ fn parse_segment_name(name: &OsStr) -> Option<u64> {
     stem.parse().ok()
 }
 
+/// What a truncation did to the disk, in order, for the tests: the order is
+/// what a crash part-way through depends on.
+#[cfg(test)]
+mod steps {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Step {
+        /// A segment file was removed.
+        Removed(u64),
+        /// The log directory was flushed.
+        DirectoryFlushed,
+        /// A segment was set to a length and flushed.
+        CutFlushed(u64, u64),
+    }
+
+    thread_local! {
+        static STEPS: RefCell<Vec<Step>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(step: Step) {
+        STEPS.with(|steps| steps.borrow_mut().push(step));
+    }
+
+    /// The steps noted on this thread since the last call.
+    pub(super) fn take() -> Vec<Step> {
+        STEPS.with(|steps| std::mem::take(&mut *steps.borrow_mut()))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use super::steps::Step;
     use super::*;
+
+    /// A cut on a segment boundary shrinks nothing that stays, so the segment
+    /// that starts at the cut is what carries it: emptied and flushed, and
+    /// only then removed. Later segments are already gone by then, the
+    /// highest first.
+    #[test]
+    fn test_a_cut_on_a_boundary_empties_and_flushes_before_it_removes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[1; 64]).unwrap(); // segments 0..=3
+        store.sync().unwrap();
+        let _ = steps::take();
+
+        store.truncate(32).unwrap();
+        assert_eq!(
+            steps::take(),
+            [
+                Step::Removed(3),
+                Step::DirectoryFlushed,
+                Step::CutFlushed(2, 0),
+                Step::Removed(2),
+            ]
+        );
+        assert_eq!(store.len().unwrap(), 32);
+        assert!(!dir.path().join(segment_name(2)).exists());
+    }
+
+    /// A cut inside a segment: every later segment is removed, the highest
+    /// first, and the directory flushed, before the shrink that makes the
+    /// cut. A crash in between leaves no shrunk segment with a full one
+    /// after it, which a strict open would refuse.
+    #[test]
+    fn test_later_segments_are_removed_before_the_cut_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[1; 64]).unwrap();
+        store.sync().unwrap();
+        let _ = steps::take();
+
+        store.truncate(20).unwrap();
+        assert_eq!(
+            steps::take(),
+            [
+                Step::Removed(3),
+                Step::Removed(2),
+                Step::DirectoryFlushed,
+                Step::CutFlushed(1, 4),
+            ]
+        );
+        assert_eq!(store.len().unwrap(), 20);
+    }
+
+    /// An empty last segment, as a power loss can leave after a cut on a
+    /// boundary, opens as a log that ends at that boundary, and is written
+    /// again from there.
+    #[test]
+    fn test_an_empty_last_segment_is_the_end_of_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(dir.path(), 16).unwrap();
+            store.write_at(0, &[1; 32]).unwrap();
+            store.sync().unwrap();
+        }
+        fs::write(dir.path().join(segment_name(2)), []).unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.len().unwrap(), 32);
+        store.write_at(32, &[2; 8]).unwrap();
+        store.sync().unwrap();
+        let mut buf = [0u8; 40];
+        assert_eq!(store.read_at(0, &mut buf).unwrap(), 40);
+        assert_eq!(&buf[32..], &[2; 8]);
+    }
 
     fn dir_dirty(store: &SegmentedStore) -> bool {
         store.dir_dirty.load(Ordering::Acquire)
@@ -666,9 +805,17 @@ mod tests {
         store.write_at(0, &[1; 40]).unwrap();
         store.sync().unwrap();
 
-        store.truncate(8).unwrap();
+        // On a boundary the last thing removed is the emptied segment at
+        // the cut: its name is left for the next sync.
+        store.truncate(16).unwrap();
         assert!(dir_dirty(&store));
         store.sync().unwrap();
+        assert!(!dir_dirty(&store));
+
+        // Inside a segment the removals are flushed before the cut is made.
+        store.write_at(16, &[1; 24]).unwrap();
+        store.sync().unwrap();
+        store.truncate(8).unwrap();
         assert!(!dir_dirty(&store));
     }
 
