@@ -206,7 +206,11 @@ above) or a missing segment file, which marks the end of the log. Suffix
 truncation to length `L` shrinks the segment containing `L` to `L % S` bytes and
 deletes every segment file with index greater than `L / S`; since 1.4, when `L`
 falls exactly on a boundary (`L % S == 0`), the segment `L / S` is deleted
-rather than left empty.
+rather than left empty. Since 1.4.1 that segment is emptied and flushed before
+it is deleted, and the later segments are deleted first, highest index first.
+A power loss can therefore leave segment `L / S` present and empty. An empty
+last segment is the end of the log, as it was before 1.4, and the next record
+is written into it.
 
 Since 1.4 an open flushes every existing segment before recovery reads it (a
 process that stopped without syncing may have left bytes only in the page

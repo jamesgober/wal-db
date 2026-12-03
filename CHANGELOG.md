@@ -18,6 +18,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.1] - 2026-12-03
+
+One durability fix for segmented logs. The record format and the directory
+layout are unchanged.
+
+### Fixed
+
+- **`truncate_after` on a segment boundary did not flush anything on Windows.**
+  When the cut ended exactly where a segment ends, the segments after it were
+  removed and no segment was shrunk, so no file was flushed; and on Windows
+  the directory is not flushed either. The call returned with the removal
+  resting on the file system alone, although the docs say the truncation is
+  durable. If a power loss undid the removal, the segment came back with its
+  records intact and the next open read them as part of the log. The segment
+  that starts at the cut is now emptied and flushed before it is removed, the
+  way a cut inside a segment is made, so the cut no longer depends on a
+  removal. Affected: segmented logs (`Wal::open_segmented`, `SegmentedStore`)
+  on Windows that call `truncate_after`, when the cut lands exactly on a
+  segment boundary, from the call until the next successful `sync`.
+  Single-file logs are not affected. On Linux and macOS the directory flush
+  that follows the removal already covered it. I have not seen this lose
+  records on a real disk; the path issued no flush, and that is not enough
+  for a log.
+- **A crash in the middle of `truncate_after` could leave a segmented log that
+  `OpenPolicy::Strict` refused to open.** The segment holding the cut could be
+  shrunk and flushed before the segments after it were removed, and a crash in
+  between left a short segment followed by full ones, which a strict open
+  reports as a log it cannot read to its end. The later segments are now
+  removed first, highest first, and their removal flushed before the cut is
+  made. No records were at risk: the default policy opened such a log and cut
+  it again.
+
+### Changed
+
+- After a power loss a segmented log may end in an empty segment file. That is
+  the end of the log, as it was before 1.4, and the next record is written
+  into it.
+
+---
+
 ## [1.4.0] - 2026-11-12
 
 Durability and data-safety fixes. The record
@@ -650,7 +690,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.4.1...HEAD
+[1.4.1]: https://github.com/jamesgober/wal-db/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/wal-db/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/wal-db/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/jamesgober/wal-db/compare/v1.1.1...v1.2.0
