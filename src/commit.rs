@@ -54,7 +54,9 @@ struct State {
     /// A flush failed. The kernel may already have dropped the pages it could
     /// not write and marked them clean, so a later flush can succeed without
     /// them reaching the disk. Nothing past `durable` can be promised again
-    /// until the log is reopened.
+    /// until the log is reopened. Also set when a truncation fails part-way
+    /// (see [`Commit::fail`]), for the same reason: the store no longer holds
+    /// what this handle believes it does.
     flush_failed: bool,
 }
 
@@ -128,24 +130,24 @@ impl Commit {
         self.cond.notify_all();
     }
 
-    /// Make every byte below `target` durable, coalescing concurrent callers
-    /// into a single fsync.
-    ///
-    /// Returns once `target` is on stable storage. If a write below `target`
-    /// failed, returns [`WalError::Corruption`] instead — that data cannot be
-    /// made durable. After a failed flush, every target past the durable
-    /// watermark returns [`WalError::Io`] until the log is reopened; waiters
-    /// must not retry the flush, because a retry can succeed without the data.
+    /// Record that a truncation failed part-way. The store may have dropped
+    /// some of what lay past the cut and kept the rest, so where the log ends
+    /// is no longer known to this handle: a record appended now could land
+    /// past a hole, and the next open would cut it. Nothing more is promised
+    /// until the log is reopened, exactly as after a failed flush.
+    pub(crate) fn fail(&self) {
+        let mut state = self.lock();
+        state.flush_failed = true;
+        self.cond.notify_all();
+    }
+
     /// Flush the store now, outside the group-commit protocol (for a
     /// truncation, with writers quiesced). A failure is permanent for this
     /// handle, as in [`sync_to`](Self::sync_to); after an earlier failure it
     /// fails at once.
     pub(crate) fn sync_now<S: WalStore>(&self, store: &S) -> Result<()> {
         if self.lock().flush_failed {
-            return Err(WalError::io(
-                "flushing to stable storage",
-                io::Error::other("an earlier flush failed; reopen the log"),
-            ));
+            return Err(failed());
         }
         let result = store.sync();
         if result.is_err() {
@@ -154,6 +156,15 @@ impl Commit {
         result
     }
 
+    /// Make every byte below `target` durable, coalescing concurrent callers
+    /// into a single fsync.
+    ///
+    /// Returns once `target` is on stable storage. If a write below `target`
+    /// failed, returns [`WalError::Corruption`] instead — that data cannot be
+    /// made durable. After a failed flush or truncation, every target past
+    /// the durable watermark returns [`WalError::Io`] until the log is
+    /// reopened; waiters must not retry the flush, because a retry can
+    /// succeed without the data.
     pub(crate) fn sync_to<S: WalStore>(&self, store: &S, target: u64) -> Result<()> {
         let mut state = self.lock();
         loop {
@@ -169,10 +180,7 @@ impl Commit {
                 return Ok(());
             }
             if state.flush_failed {
-                return Err(WalError::io(
-                    "flushing to stable storage",
-                    io::Error::other("an earlier flush failed; reopen the log"),
-                ));
+                return Err(failed());
             }
 
             if state.committed >= target && !state.syncing {
@@ -212,6 +220,15 @@ impl Commit {
             }
         }
     }
+}
+
+/// The error every sync past the durable watermark returns once a flush or a
+/// truncation has failed.
+fn failed() -> WalError {
+    WalError::io(
+        "flushing to stable storage",
+        io::Error::other("an earlier flush or truncation failed; reopen the log"),
+    )
 }
 
 impl State {
