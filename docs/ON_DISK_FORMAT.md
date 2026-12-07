@@ -262,6 +262,25 @@ and cut the whole log.) A reader that does not understand the `head` file
 ignores it entirely (it is not a `.wal` segment), which is correct only for logs
 that never had a prefix dropped.
 
+### Secure delete (since 1.5)
+
+With secure delete on, every byte a truncation drops is overwritten with zeros
+and flushed before it is freed. A prefix drop writes the `head` marker first,
+then zeros the start of the segment that holds the new head (from the lowest
+offset not yet zeroed up to the head), then zeros and deletes each segment
+below it. A suffix truncation zeros the segments it deletes and the part of
+the segment it shortens, before the deletion or the shrink.
+
+When a prefix drop zeros the start of segment 0, it writes 8 bytes at offset
+0: `FF 57 49 50 45 44 FF FF` (`0xFF`, `WIPED`, `0xFF 0xFF`). The rest of the
+dropped range stays zeros. An open that finds no readable `head` marker while
+segment 0 starts with these bytes refuses with `Corruption`, as it does when
+the lowest segment is above 0: the records at 0 were dropped, and reading the
+log from 0 would find nothing and cut it. A suffix truncation never writes the
+mark: a log cut back to 0 is empty, which recovery finds from the zeros.
+Readers before 1.5 never see the mark on a log whose marker is intact, since
+they start at the head.
+
 <hr>
 <br>
 

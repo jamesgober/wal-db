@@ -145,7 +145,7 @@ impl Wal<FileStore> {
     /// # }
     /// ```
     pub fn open_with(path: impl AsRef<Path>, config: WalConfig) -> Result<Self> {
-        let store = FileStore::open(path)?;
+        let store = FileStore::open(path)?.with_secure_delete(config.secure_delete());
         Self::with_store_and_config(store, config)
     }
 }
@@ -197,7 +197,8 @@ impl Wal<crate::segment::SegmentedStore> {
         segment_size: u64,
         config: WalConfig,
     ) -> Result<Self> {
-        let store = crate::segment::SegmentedStore::open(dir, segment_size)?;
+        let store = crate::segment::SegmentedStore::open(dir, segment_size)?
+            .with_secure_delete(config.secure_delete());
         Self::with_store_and_config(store, config)
     }
 }

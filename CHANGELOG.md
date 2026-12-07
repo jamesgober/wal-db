@@ -18,6 +18,44 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.5.0] - 2026-12-07
+
+Secure delete: bytes the log drops can be overwritten before they are freed.
+Off by default; the record format, the directory layout and every existing
+call are unchanged.
+
+### Added
+
+- **`WalConfig::with_secure_delete(bool)`** and `WalConfig::secure_delete()`.
+  When on, the store `Wal::open_with` or `Wal::open_segmented_with` opens
+  overwrites dropped bytes with zeros, and flushes them, before it frees them:
+  - `truncate_before` zeros every byte below the new head: the segments it
+    removes, whole, and the start of the segment that holds the head. The
+    first drop after an open also zeros what an earlier run left below its
+    head (a run without secure delete, or one that stopped part-way).
+  - `truncate_after`, and the cut of a torn tail at open, zero what they cut
+    before the file is shortened or removed.
+- **`SegmentedStore::with_secure_delete(bool)`** and
+  **`FileStore::with_secure_delete(bool)`**, the same for a store passed to
+  `Wal::with_store_and_config`, which keeps its own setting.
+- A `truncate_before` benchmark, plain and secure.
+
+### Security
+
+- When secure delete zeros the start of segment 0, it writes an 8-byte mark
+  at offset 0. A log whose head marker is then lost is refused at open with
+  `Corruption`, rather than read from 0, where recovery would find no record
+  and cut the whole log.
+- Cost: about one more write of each dropped byte, flushed, paid by the call
+  that drops it; appends, syncs and reads are unchanged. Measured on Windows
+  (NVMe), dropping 1 MiB from a log of 256 KiB segments: 13 ms plain, 66 ms
+  secure, most of it one flush per segment.
+- Limits: on a file system that writes in place the old bytes are gone once
+  the zeros are flushed. A copy-on-write file system, a disk that remaps
+  blocks (SSD wear levelling), or a snapshot may still keep them.
+
+---
+
 ## [1.4.2] - 2026-12-06
 
 Two fixes for segmented logs. The record format, the directory layout and the
@@ -739,7 +777,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.4.2...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/jamesgober/wal-db/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/jamesgober/wal-db/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/jamesgober/wal-db/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/wal-db/compare/v1.3.0...v1.4.0

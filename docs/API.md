@@ -789,6 +789,8 @@ impl WalConfig {
     pub const fn recovery_policy(self) -> RecoveryPolicy;
     pub const fn with_open_policy(self, policy: OpenPolicy) -> Self;   // since 1.1
     pub const fn open_policy(self) -> OpenPolicy;                     // since 1.1
+    pub const fn with_secure_delete(self, on: bool) -> Self;          // since 1.5
+    pub const fn secure_delete(self) -> bool;                         // since 1.5
 }
 ```
 
@@ -808,6 +810,46 @@ request.
 
 **`open_policy`** — what opening the log does with damage it finds; see
 [`OpenPolicy`](#openpolicy). Defaults to `TruncateTail`.
+
+**`secure_delete`** (since 1.5): overwrite the bytes the log drops with zeros,
+and flush them, before they are freed. Off by default. It applies to the store
+[`Wal::open_with`](#walopen_with) or [`Wal::open_segmented`](#walopen_segmented)
+(`open_segmented_with`) opens; a store passed to `with_store_and_config` keeps
+its own setting (`FileStore::with_secure_delete`,
+`SegmentedStore::with_secure_delete`).
+
+- `truncate_before` zeros every byte below the new head: the segments it
+  removes, whole, and the start of the segment that holds the head. The first
+  drop after an open also zeros what an earlier run left below its head.
+- `truncate_after`, and the cut of a torn tail at open, zero what they cut
+  before the file is shortened or removed.
+- When the start of segment 0 is zeroed, an 8-byte mark is written at offset
+  0, so a log whose `head` marker is later lost is refused at open instead of
+  being read from 0 (see `docs/ON_DISK_FORMAT.md`).
+
+The cost is about one more write of each dropped byte, flushed, paid by the
+call that drops it; appends, syncs and reads are unchanged. Measured on Windows
+(NVMe), dropping 1 MiB from a log of 256 KiB segments: 13 ms plain, 66 ms
+secure, most of it one flush per segment. On a file system that writes in
+place the old bytes are gone once the zeros are flushed; a copy-on-write file
+system, a disk that remaps blocks (SSD wear levelling), or a snapshot may
+still keep them.
+
+```rust
+use wal_db::{Wal, WalConfig};
+
+# fn main() -> Result<(), wal_db::WalError> {
+# let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+let config = WalConfig::new().with_secure_delete(true);
+let wal = Wal::open_segmented_with(dir.path(), 16 * 1024 * 1024, config)?;
+wal.append(b"applied")?;
+let checkpoint = wal.append(b"next")?;
+wal.sync()?;
+// The bytes of "applied" are zeros on disk once this returns.
+wal.truncate_before(checkpoint)?;
+# Ok(())
+# }
+```
 
 ```rust
 use wal_db::{RecoveryPolicy, WalConfig};
@@ -1053,6 +1095,7 @@ pub struct FileStore { /* private */ }
 impl FileStore {
     pub fn open(path: impl AsRef<Path>) -> Result<Self>;
     pub fn path(&self) -> &Path;
+    pub fn with_secure_delete(self, on: bool) -> Self;   // since 1.5
 }
 ```
 
@@ -1118,6 +1161,7 @@ impl SegmentedStore {
     pub fn open(dir: impl AsRef<Path>, segment_size: u64) -> Result<Self>;
     pub fn dir(&self) -> &Path;
     pub fn segment_size(&self) -> u64;
+    pub fn with_secure_delete(self, on: bool) -> Self;   // since 1.5
 }
 ```
 

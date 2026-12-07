@@ -134,6 +134,9 @@ pub struct FileStore {
     /// [`sync`](WalStore::sync): that is what makes a new file's name durable.
     parent: PathBuf,
     parent_dirty: AtomicBool,
+    /// Bytes a truncation drops are overwritten with zeros and flushed
+    /// before the file is shortened.
+    secure_delete: bool,
 }
 
 impl FileStore {
@@ -162,7 +165,32 @@ impl FileStore {
             path,
             parent,
             parent_dirty: AtomicBool::new(true),
+            secure_delete: false,
         })
+    }
+
+    /// Overwrite the bytes a truncation drops with zeros, and flush them,
+    /// before the file is shortened, so they do not stay readable in the
+    /// blocks the file system frees. Off by default.
+    ///
+    /// [`WalConfig::with_secure_delete`](crate::WalConfig::with_secure_delete)
+    /// sets this for the store [`Wal::open_with`](crate::Wal::open_with)
+    /// opens.
+    ///
+    /// ```
+    /// use wal_db::{FileStore, Wal};
+    /// # fn main() -> Result<(), wal_db::WalError> {
+    /// # let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+    /// let store = FileStore::open(dir.path().join("log.wal"))?.with_secure_delete(true);
+    /// let wal = Wal::with_store(store)?;
+    /// # let _ = wal;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_secure_delete(mut self, on: bool) -> Self {
+        self.secure_delete = on;
+        self
     }
 
     /// The path this store was opened from.
@@ -182,6 +210,15 @@ impl WalStore for FileStore {
     }
 
     fn truncate(&self, len: u64) -> Result<()> {
+        if self.secure_delete {
+            let end = self.len()?;
+            if end > len {
+                pwrite_zeros(&self.file, len, end)
+                    .map_err(|e| WalError::io("wiping the cut end of the log", e))?;
+                durable_sync(&self.file)
+                    .map_err(|e| WalError::io("flushing the wiped end of the log", e))?;
+            }
+        }
         self.file
             .set_len(len)
             .map_err(|e| WalError::io("truncating the log", e))
@@ -456,6 +493,24 @@ pub(crate) fn pwrite_all(file: &File, mut offset: u64, mut buf: &[u8]) -> io::Re
     Ok(())
 }
 
+/// Overwrite `file` from byte `from` up to `to` with zeros. Nothing past `to`
+/// is touched and the file is not extended beyond it.
+pub(crate) fn pwrite_zeros(file: &File, from: u64, to: u64) -> io::Result<()> {
+    /// Zeros written per call: enough for the overwrite to run at disk speed.
+    const CHUNK: u64 = 256 * 1024;
+    if from >= to {
+        return Ok(());
+    }
+    let zeros = vec![0u8; usize::try_from((to - from).min(CHUNK)).unwrap_or(0)];
+    let mut at = from;
+    while at < to {
+        let n = usize::try_from(to - at).map_or(zeros.len(), |left| left.min(zeros.len()));
+        pwrite_all(file, at, &zeros[..n])?;
+        at += n as u64;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 pub(crate) fn pread_fill(file: &File, mut offset: u64, buf: &mut [u8]) -> io::Result<usize> {
     use std::os::unix::fs::FileExt;
@@ -544,6 +599,39 @@ mod dir_tests {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_pwrite_zeros_covers_the_range_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("f");
+        fs::write(&path, vec![0xAB; 600 * 1024]).unwrap();
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        pwrite_zeros(&file, 10, 600 * 1024 - 10).unwrap();
+        pwrite_zeros(&file, 5, 5).unwrap();
+        drop(file);
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes.len(), 600 * 1024);
+        assert_eq!(&bytes[..10], &[0xAB; 10]);
+        assert!(bytes[10..600 * 1024 - 10].iter().all(|&b| b == 0));
+        assert_eq!(&bytes[600 * 1024 - 10..], &[0xAB; 10]);
+    }
+
+    #[test]
+    fn test_a_secure_cut_keeps_what_comes_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::open(dir.path().join("log.wal"))
+            .unwrap()
+            .with_secure_delete(true);
+        store.write_at(0, &[0xAB; 100]).unwrap();
+        store.truncate(40).unwrap();
+        assert_eq!(store.len().unwrap(), 40);
+        let mut buf = [0u8; 40];
+        assert_eq!(store.read_at(0, &mut buf).unwrap(), 40);
+        assert_eq!(buf, [0xAB; 40]);
+        store.truncate(40).unwrap();
+        assert_eq!(store.len().unwrap(), 40);
+    }
 
     #[test]
     fn test_memstore_write_at_advances_len() {

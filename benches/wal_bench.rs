@@ -263,6 +263,39 @@ fn bench_strict_torn_tail(c: &mut Criterion) {
     group.finish();
 }
 
+/// Dropping 1 MiB of applied records from a log of 256 KiB segments, with
+/// and without secure delete: the cost of zeroing and flushing what is
+/// dropped.
+fn bench_truncate_before(c: &mut Criterion) {
+    const RECORDS: usize = 4096; // 4096 * (8 + 256) bytes: just over 1 MiB
+    let mut group = c.benchmark_group("truncate_before");
+    group.sample_size(20);
+    for (name, secure) in [("1mib", false), ("1mib_secure", true)] {
+        group.bench_function(name, |b| {
+            b.iter_batched(
+                || {
+                    let dir = tempfile::tempdir().expect("temp dir");
+                    let config = WalConfig::new().with_secure_delete(secure);
+                    let wal =
+                        Wal::open_segmented_with(dir.path(), 256 * 1024, config).expect("open log");
+                    for _ in 0..RECORDS {
+                        let _ = wal.append(PAYLOAD).expect("append");
+                    }
+                    let last = wal.append(PAYLOAD).expect("append");
+                    wal.sync().expect("sync");
+                    (dir, wal, last)
+                },
+                |(dir, wal, last)| {
+                    let _ = wal.truncate_before(black_box(last)).expect("truncate");
+                    (dir, wal)
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_reservation,
@@ -273,6 +306,7 @@ criterion_group!(
     bench_segmented,
     bench_commit_group,
     bench_recovery,
-    bench_strict_torn_tail
+    bench_strict_torn_tail,
+    bench_truncate_before
 );
 criterion_main!(benches);
