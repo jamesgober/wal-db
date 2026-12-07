@@ -169,7 +169,8 @@ impl SegmentedStore {
 
         check_segment_size(&dir, segment_size, &found)?;
 
-        let total_len = match found.last() {
+        // Where the segment files end.
+        let files_end = match found.last() {
             Some(&(index, len)) => index.saturating_mul(segment_size).saturating_add(len),
             None => 0,
         };
@@ -178,7 +179,14 @@ impl SegmentedStore {
         // recovery resumes from the same place after a crash.
         let lowest = found.first().map_or(0, |&(index, _)| index);
         let head = match read_head_file(&dir)? {
-            Some(head) => head.min(total_len),
+            // The marker is the head even when the files end before it. That
+            // happens after a crash: the head was recorded durably, and the
+            // records at and after it had not reached the disk, or were torn
+            // and cut (which can remove the last segment). Moving the head
+            // back to where the files end would hand out again the offsets
+            // below it, and the marker, still on disk, would then hide the
+            // records written there at the next open.
+            Some(head) => head,
             // No marker (or a damaged one) and segment 0 still here: the whole
             // log is present and recovery reads it from the start.
             None if lowest == 0 => 0,
@@ -195,6 +203,9 @@ impl SegmentedStore {
                 "the segment holding the log's head is missing",
             ));
         }
+        // A log never ends before its head. With the files ending short of
+        // it the log is empty, and the next record is written at the head.
+        let total_len = files_end.max(head);
 
         // Flush every segment before recovery reads it, and keep the handles.
         let mut segments = HashMap::with_capacity(found.len());
