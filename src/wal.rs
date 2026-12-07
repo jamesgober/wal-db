@@ -610,7 +610,10 @@ impl<S: WalStore> Wal<S> {
     /// # Errors
     ///
     /// - [`WalError::Corruption`] if `lsn` does not point at an intact record.
-    /// - [`WalError::Io`] if the truncation or its sync fails.
+    /// - [`WalError::Io`] if the truncation or its sync fails. Either failure
+    ///   is permanent for this handle, like a failed [`sync`](Wal::sync): the
+    ///   store may hold only part of what the log expects, so every later
+    ///   sync of new records returns [`WalError::Io`]. Reopen the log.
     ///
     /// # Examples
     ///
@@ -634,7 +637,13 @@ impl<S: WalStore> Wal<S> {
     /// ```
     pub fn truncate_after(&self, lsn: Lsn) -> Result<()> {
         let new_end = self.record_end(lsn.get())?;
-        self.store.truncate(new_end)?;
+        if let Err(error) = self.store.truncate(new_end) {
+            // The store may have dropped part of what lies past the cut and
+            // kept the rest. The log's end is unknown until a reopen, so no
+            // later sync may acknowledge anything.
+            self.commit.fail();
+            return Err(error);
+        }
         // The log's end moves before the sync, so whatever the sync's outcome
         // the next append lands at the new end, never past a gap; and the sync
         // goes through the commit layer, so a failed one is permanent for this
@@ -695,6 +704,11 @@ impl<S: WalStore> Wal<S> {
     /// cannot reclaim a prefix without moving the surviving bytes (which would
     /// change their LSNs), so it is left unchanged and the returned head is
     /// `Lsn(0)`.
+    ///
+    /// The head is durable when the call returns. The records at and after it
+    /// are as durable as the last [`sync`](Wal::sync), no more. If a crash
+    /// takes all of them, the log opens empty at its head: [`len`](Wal::len)
+    /// is the head, and the next record gets that LSN, never one below it.
     ///
     /// # Exclusive access
     ///

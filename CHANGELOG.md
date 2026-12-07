@@ -18,6 +18,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.2] - 2026-12-06
+
+Two fixes for segmented logs. The record format, the directory layout and the
+API are unchanged.
+
+### Fixed
+
+- **After a crash a segmented log could hand out LSNs below its own head, and
+  the next open did not read the records written there.** `truncate_before`
+  flushes the head marker, not the records at and after the new head. If a
+  power loss took all of those records, the segment files ended before the
+  head, and the open moved the head back to where the files ended. Records
+  appended after that got LSNs below the head in the marker. At the next open
+  the marker won: synced records below it were not read, and when a record lay
+  across it the open was refused with "nothing at the start of the log
+  verifies" (before 1.4 the default open cut the log there instead). 1.4.0 and
+  1.4.1 had a second way in: a head on a segment boundary, one torn record
+  after it, and two opens in a row with nothing appended in between. The
+  first open cut the torn record and removed the only segment left, and the
+  second started the log at LSN 0. The marker is now the head whatever the
+  files hold: a log whose files end before its head is empty and starts at
+  the head, so `len()` is the head and the next record gets that LSN.
+  Affected: segmented logs (`Wal::open_segmented`, `SegmentedStore`) that call
+  `truncate_before`, on every 1.x version and every platform, after a crash
+  or power loss that took everything at and after the head. Single-file logs
+  are not affected.
+- **A `truncate_after` that failed part-way left the handle running.** On a
+  segmented log the segments past the cut are removed one file at a time. If
+  one removal failed after others had gone through, the call returned the
+  error and the handle carried on with the old end of the log. Records
+  appended after that were written past a hole, `sync` acknowledged them, and
+  the next open stopped at the hole and cut them off. A failed truncation now
+  stops the handle the way a failed sync does: later syncs of new records
+  return `WalError::Io` until the log is reopened. Affected: segmented logs
+  that call `truncate_after`, get an error back and keep using the same
+  handle. On Windows a removal fails when another handle has the file open
+  without sharing deletes, which is how I reproduced it; a permission or I/O
+  error does the same on any platform.
+
+**If a log already went through the first one:** 1.4.2 opens it from the head
+in the marker. If nothing was appended since the head went back, there is
+nothing to do. Records that an earlier version wrote below the head are still
+in the segment files, and 1.4.2 neither reads nor deletes them; an open that
+was refused is still refused. The release note has the steps for reading
+those records back from a copy of the directory:
+[docs/release/v1.4.2.md](./docs/release/v1.4.2.md).
+
+---
+
 ## [1.4.1] - 2026-12-03
 
 One durability fix for segmented logs. The record format and the directory
@@ -690,7 +739,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.4.1...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.4.2...HEAD
+[1.4.2]: https://github.com/jamesgober/wal-db/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/jamesgober/wal-db/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/jamesgober/wal-db/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/jamesgober/wal-db/compare/v1.2.0...v1.3.0

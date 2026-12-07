@@ -282,3 +282,108 @@ fn test_a_failed_sync_in_truncate_after_is_sticky() {
     assert_eq!(next.get(), 12, "appended at the truncated end");
     assert!(wal.sync().is_err(), "the earlier failed flush is permanent");
 }
+
+/// A store whose `truncate` drops only part of what lies past the cut and
+/// then fails, once `fail_at` is set: it cuts to that length instead. A
+/// segmented store does this when one of several segment files cannot be
+/// removed.
+struct HalfTruncateStore {
+    inner: Arc<MemStore>,
+    fail_at: Arc<Mutex<Option<u64>>>,
+}
+
+impl WalStore for HalfTruncateStore {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> wal_db::Result<()> {
+        self.inner.write_at(offset, bytes)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        if let Some(partial) = *self.fail_at.lock().unwrap() {
+            self.inner.truncate(partial.max(len))?;
+            return Err(WalError::from(std::io::Error::other("EACCES")));
+        }
+        self.inner.truncate(len)
+    }
+    fn sync(&self) -> wal_db::Result<()> {
+        Ok(())
+    }
+    fn len(&self) -> wal_db::Result<u64> {
+        self.inner.len()
+    }
+}
+
+/// A truncation that fails part-way leaves the store shorter than the log
+/// believes. Nothing appended after that may be acknowledged: it would sit
+/// past a hole, and the next open would cut it.
+#[test]
+fn test_a_failed_truncation_stops_the_log() {
+    let inner = Arc::new(MemStore::new());
+    let fail_at = Arc::new(Mutex::new(None));
+    let wal = Wal::with_store(HalfTruncateStore {
+        inner: Arc::clone(&inner),
+        fail_at: Arc::clone(&fail_at),
+    })
+    .unwrap();
+    let keep = wal.append(b"keep").unwrap();
+    let _ = wal.append(b"drop 1").unwrap();
+    let last = wal.append(b"drop 2").unwrap();
+    wal.sync().unwrap();
+
+    // The store drops "drop 2" and then fails; "drop 1" is still there.
+    *fail_at.lock().unwrap() = Some(last.get());
+    assert!(wal.truncate_after(keep).is_err());
+    *fail_at.lock().unwrap() = None;
+
+    let late = wal.append(b"late").and_then(|_| wal.sync());
+    let reopened = Wal::with_store(MemStore::clone(&inner)).unwrap();
+    let has_late = reopened
+        .iter()
+        .unwrap()
+        .any(|entry| entry.is_ok_and(|record| record.data() == b"late"));
+    assert!(
+        late.is_err() || has_late,
+        "a record was acknowledged and the next open does not have it"
+    );
+    assert!(late.is_err(), "the failure is permanent for this handle");
+    assert!(wal.append_and_sync(b"later").is_err());
+}
+
+/// The same on a real segmented log on Windows, where another program can
+/// hold a segment file open in a way that forbids removing it.
+#[cfg(windows)]
+#[test]
+fn test_a_segment_that_cannot_be_removed_stops_the_log() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const SHARE_READ_WRITE: u32 = 0x1 | 0x2; // and not FILE_SHARE_DELETE
+
+    let dir = tempfile::tempdir().unwrap();
+    let wal = Wal::open_segmented(dir.path(), 64).unwrap();
+    let lsns: Vec<Lsn> = (0..8).map(|_| wal.append(&[1u8; 24]).unwrap()).collect();
+    wal.sync().unwrap();
+    assert_eq!(seg_files(dir.path()).len(), 4);
+
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(SHARE_READ_WRITE)
+        .open(dir.path().join(format!("{:020}.wal", 2)))
+        .unwrap();
+    // Segment 3 goes, segment 2 cannot.
+    assert!(wal.truncate_after(lsns[1]).is_err());
+    drop(held);
+
+    let late = wal.append(b"late").and_then(|_| wal.sync());
+    drop(wal);
+    let wal = Wal::open_segmented(dir.path(), 64).unwrap();
+    let has_late = wal
+        .iter()
+        .unwrap()
+        .any(|entry| entry.is_ok_and(|record| record.data() == b"late"));
+    assert!(
+        late.is_err() || has_late,
+        "a record was acknowledged and the next open does not have it"
+    );
+    assert!(late.is_err(), "the failure is permanent for this handle");
+}

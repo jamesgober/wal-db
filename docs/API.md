@@ -532,7 +532,10 @@ compaction, where the engine pauses, truncates, and resumes.
 
 **Returns** `Ok(())`, or [`WalError::Corruption`](#walerror) if `lsn` does not
 point at an intact record, or [`WalError::Io`](#walerror) if the truncation or its
-sync fails.
+sync fails. A failed truncation, like a failed sync, is permanent for the handle:
+part of what lay past the cut may be gone and the rest still there, so the end of
+the log is not known. Every later [`sync`](#walsync) of new records returns
+`WalError::Io`; reopen the log, which reads what is on disk and finds its end.
 
 ```rust
 use wal_db::{MemStore, Wal};
@@ -572,6 +575,11 @@ marker), so a crash recovers from the same boundary; a little space just before
 is never dropped. A **single-file** log cannot reclaim a prefix without moving the
 surviving bytes (which would change their LSNs), so it is left unchanged and the
 returned head is `Lsn(0)`.
+
+The head is durable when the call returns. The records at and after it are as
+durable as your last [`sync`](#walsync), no more. If a crash takes all of them,
+the log opens empty at its head: [`len`](#wallen--walis_empty) is the head, and the next record
+gets that LSN, never one below it.
 
 Like [`truncate_after`](#waltruncate_after), this requires **exclusive access** —
 no concurrent `append`, `sync`, `iter`, or other truncation — because it removes
