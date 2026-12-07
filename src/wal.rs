@@ -705,6 +705,11 @@ impl<S: WalStore> Wal<S> {
     /// change their LSNs), so it is left unchanged and the returned head is
     /// `Lsn(0)`.
     ///
+    /// The head is durable when the call returns. The records at and after it
+    /// are as durable as the last [`sync`](Wal::sync), no more. If a crash
+    /// takes all of them, the log opens empty at its head: [`len`](Wal::len)
+    /// is the head, and the next record gets that LSN, never one below it.
+    ///
     /// # Exclusive access
     ///
     /// Like [`truncate_after`](Wal::truncate_after), this must **not** run

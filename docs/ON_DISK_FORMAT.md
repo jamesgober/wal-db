@@ -243,6 +243,15 @@ it over `head`, and flushes the directory where the platform allows. A crash
 leaves the old marker or the new one, and possibly a stale `head.tmp`, which
 readers ignore.
 
+The marker is the head even when the segment files end before it. Dropping a
+prefix flushes the marker, not the records at and after the new head, so a
+power loss can take those records and leave the files shorter than the head,
+or leave no segment file at all. The log is then empty and starts at its head:
+its length is the head offset and the next record is written there. Whatever
+the files hold below the head is never read. (Before 1.4.2 an open moved the
+head back to where the files ended, and the records written after that got
+offsets below the marker, which the next open did not read.)
+
 On open, a marker that is missing, short, or whose checksum does not match is
 treated as absent. While segment 0 still exists the head falls back to 0 and
 recovery reads the whole log, which never skips a live record. Once a prefix has
