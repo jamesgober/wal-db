@@ -275,6 +275,11 @@ impl WalConfig {
     /// ([`SegmentedStore::with_secure_delete`](crate::SegmentedStore::with_secure_delete),
     /// [`FileStore::with_secure_delete`](crate::FileStore::with_secure_delete)).
     ///
+    /// An iterator still reading below the new head while `truncate_before`
+    /// runs meets the zeros and returns
+    /// [`WalError::Corruption`](crate::WalError::Corruption) there: run
+    /// prefix drops and such reads one at a time.
+    ///
     /// The cost is about one more write of every byte the log drops, flushed,
     /// paid by the call that drops it; appends and reads are unchanged. On a
     /// file system that writes in place the old bytes are gone once the zeros

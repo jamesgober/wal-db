@@ -263,6 +263,8 @@ impl SegmentedStore {
     /// including the cut of a torn tail at open, zeros what it cuts. Each
     /// dropped byte is written once more and flushed, so the cost is about
     /// one extra write of the log's volume, paid by the call that drops it.
+    /// An iterator still reading below the new head while the drop runs
+    /// meets the zeros and returns [`WalError::Corruption`] there.
     ///
     /// On a file system that writes in place the old bytes are gone once the
     /// zeros are flushed. A copy-on-write file system, a disk that remaps

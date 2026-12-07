@@ -826,6 +826,9 @@ its own setting (`FileStore::with_secure_delete`,
 - When the start of segment 0 is zeroed, an 8-byte mark is written at offset
   0, so a log whose `head` marker is later lost is refused at open instead of
   being read from 0 (see `docs/ON_DISK_FORMAT.md`).
+- An iterator still reading below the new head while `truncate_before` runs
+  meets the zeros and returns `WalError::Corruption` there; run prefix drops
+  and such reads one at a time.
 
 The cost is about one more write of each dropped byte, flushed, paid by the
 call that drops it; appends, syncs and reads are unchanged. Measured on Windows
