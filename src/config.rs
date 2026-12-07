@@ -169,6 +169,7 @@ pub struct WalConfig {
     max_record_size: u32,
     recovery_policy: RecoveryPolicy,
     open_policy: OpenPolicy,
+    secure_delete: bool,
 }
 
 impl WalConfig {
@@ -187,6 +188,7 @@ impl WalConfig {
             max_record_size: DEFAULT_MAX_RECORD_SIZE,
             recovery_policy: RecoveryPolicy::StopAtFirstError,
             open_policy: OpenPolicy::TruncateTail,
+            secure_delete: false,
         }
     }
 
@@ -257,6 +259,48 @@ impl WalConfig {
     #[must_use]
     pub const fn open_policy(self) -> OpenPolicy {
         self.open_policy
+    }
+
+    /// Overwrite the bytes the log drops with zeros, and flush them, before
+    /// they are freed: the records below the head that
+    /// [`Wal::truncate_before`](crate::Wal::truncate_before) drops, and the
+    /// bytes a cut removes ([`Wal::truncate_after`](crate::Wal::truncate_after),
+    /// and a torn tail cut at open). Off by default.
+    ///
+    /// It applies to the store [`Wal::open_with`](crate::Wal::open_with) or
+    /// [`Wal::open_segmented_with`](crate::Wal::open_segmented_with) opens.
+    /// A store handed to
+    /// [`Wal::with_store_and_config`](crate::Wal::with_store_and_config)
+    /// keeps its own setting
+    /// ([`SegmentedStore::with_secure_delete`](crate::SegmentedStore::with_secure_delete),
+    /// [`FileStore::with_secure_delete`](crate::FileStore::with_secure_delete)).
+    ///
+    /// An iterator still reading below the new head while `truncate_before`
+    /// runs meets the zeros and returns
+    /// [`WalError::Corruption`](crate::WalError::Corruption) there: run
+    /// prefix drops and such reads one at a time.
+    ///
+    /// The cost is about one more write of every byte the log drops, flushed,
+    /// paid by the call that drops it; appends and reads are unchanged. On a
+    /// file system that writes in place the old bytes are gone once the zeros
+    /// are flushed. A copy-on-write file system, a disk that remaps blocks
+    /// (SSD wear levelling), or a snapshot may still keep them.
+    ///
+    /// ```
+    /// use wal_db::WalConfig;
+    /// let config = WalConfig::new().with_secure_delete(true);
+    /// assert!(config.secure_delete());
+    /// ```
+    #[must_use]
+    pub const fn with_secure_delete(mut self, on: bool) -> Self {
+        self.secure_delete = on;
+        self
+    }
+
+    /// Whether dropped bytes are overwritten before they are freed.
+    #[must_use]
+    pub const fn secure_delete(self) -> bool {
+        self.secure_delete
     }
 }
 

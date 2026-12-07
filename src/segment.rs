@@ -29,7 +29,8 @@ use std::{
 use crate::{
     error::{Result, WalError},
     store::{
-        WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all, sync_dir,
+        WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
+        pwrite_zeros, sync_dir,
     },
 };
 
@@ -56,6 +57,10 @@ const META_MAGIC: &[u8; 8] = b"WALSEGSZ";
 /// Size of the meta file: magic, the segment size as a u64, and a CRC32C of
 /// both.
 const META_FILE_LEN: usize = 8 + 8 + 4;
+/// Written at offset 0 when secure delete wipes the start of segment 0, so
+/// that a log whose head marker is later lost is refused at open rather than
+/// read from 0, where recovery would find no record and cut the whole log.
+const WIPED_START: [u8; 8] = *b"\xffWIPED\xff\xff";
 
 /// A [`WalStore`] that stripes one flat byte space across fixed-size segment
 /// files in a directory.
@@ -101,6 +106,14 @@ pub struct SegmentedStore {
     dir_dirty: AtomicBool,
     /// This store created the log directory, whose own name lives in its parent.
     parent_dirty: AtomicBool,
+    /// Dropped bytes are overwritten with zeros, and flushed, before their
+    /// segment is removed or cut.
+    secure_delete: bool,
+    /// Under secure delete, the lowest offset that may still hold bytes of
+    /// records below the head: everything under it is already zeros or gone.
+    /// Starts at the lowest segment at open, so bytes left by a run without
+    /// secure delete (or one that stopped part-way) are wiped too.
+    wipe_from: AtomicU64,
 }
 
 /// One open segment file and whether it holds bytes written since its last
@@ -187,6 +200,14 @@ impl SegmentedStore {
             // below it, and the marker, still on disk, would then hide the
             // records written there at the next open.
             Some(head) => head,
+            // No marker (or a damaged one) and segment 0 wiped at its start:
+            // records were dropped, and where the log now starts is lost.
+            None if lowest == 0 && !found.is_empty() && starts_wiped(&dir)? => {
+                return Err(WalError::corruption(
+                    0,
+                    "the log's start was wiped and its head marker is missing or damaged",
+                ));
+            }
             // No marker (or a damaged one) and segment 0 still here: the whole
             // log is present and recovery reads it from the start.
             None if lowest == 0 => 0,
@@ -227,7 +248,85 @@ impl SegmentedStore {
             head: AtomicU64::new(head),
             dir_dirty: AtomicBool::new(true),
             parent_dirty: AtomicBool::new(created),
+            secure_delete: false,
+            wipe_from: AtomicU64::new(lowest.saturating_mul(segment_size)),
         })
+    }
+
+    /// Overwrite dropped bytes with zeros, and flush them, before they are
+    /// freed, so a removed or cut record does not stay readable in the
+    /// blocks the file system frees. Off by default.
+    ///
+    /// Under it, [`truncate_before`](WalStore::truncate_before) zeros every
+    /// byte below the new head: the segments it removes, and the start of
+    /// the segment that holds the head. [`truncate`](WalStore::truncate),
+    /// including the cut of a torn tail at open, zeros what it cuts. Each
+    /// dropped byte is written once more and flushed, so the cost is about
+    /// one extra write of the log's volume, paid by the call that drops it.
+    /// An iterator still reading below the new head while the drop runs
+    /// meets the zeros and returns [`WalError::Corruption`] there.
+    ///
+    /// On a file system that writes in place the old bytes are gone once the
+    /// zeros are flushed. A copy-on-write file system, a disk that remaps
+    /// blocks (SSD wear levelling), or a snapshot may still keep them.
+    ///
+    /// [`WalConfig::with_secure_delete`](crate::WalConfig::with_secure_delete)
+    /// sets this for the store
+    /// [`Wal::open_segmented_with`](crate::Wal::open_segmented_with) opens.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use wal_db::{SegmentedStore, Wal};
+    ///
+    /// # fn main() -> Result<(), wal_db::WalError> {
+    /// # let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+    /// let store = SegmentedStore::open(dir.path(), 1024 * 1024)?.with_secure_delete(true);
+    /// let wal = Wal::with_store(store)?;
+    /// let _ = wal.append(b"dropped")?;
+    /// let kept = wal.append(b"kept")?;
+    /// wal.sync()?;
+    /// // The bytes of the first record are zeros on disk after this.
+    /// let _ = wal.truncate_before(kept)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_secure_delete(mut self, on: bool) -> Self {
+        self.secure_delete = on;
+        self
+    }
+
+    /// Overwrite bytes `from..to` of segment `index` (offsets within it)
+    /// with zeros, never past the file's end, and flush them. A segment that
+    /// is not there has nothing to wipe. With `mark`, a wipe of the start of
+    /// segment 0 leaves [`WIPED_START`] there: records below the head were
+    /// dropped, so the log must not be read from 0 if its marker is lost. A
+    /// cut ([`truncate`](WalStore::truncate)) does not mark: a log cut back
+    /// to 0 is empty, which recovery finds from the zeros.
+    fn wipe_segment(&self, index: u64, from: u64, to: u64, mark: bool) -> Result<()> {
+        let Some(segment) = self.segment_for_read(index)? else {
+            return Ok(());
+        };
+        let end = segment
+            .file
+            .metadata()
+            .map_err(|e| WalError::io("reading segment metadata", e))?
+            .len()
+            .min(to);
+        if from >= end {
+            return Ok(());
+        }
+        pwrite_zeros(&segment.file, from, end)
+            .map_err(|e| WalError::io("wiping dropped log bytes", e))?;
+        if mark && index == 0 && from == 0 && end >= WIPED_START.len() as u64 {
+            pwrite_all(&segment.file, 0, &WIPED_START)
+                .map_err(|e| WalError::io("wiping dropped log bytes", e))?;
+        }
+        durable_sync(&segment.file).map_err(|e| WalError::io("flushing wiped log bytes", e))?;
+        #[cfg(test)]
+        steps::note(steps::Step::Wiped(index, from, end));
+        Ok(())
     }
 
     /// The directory holding the segment files.
@@ -508,6 +607,9 @@ impl WalStore for SegmentedStore {
         later.sort_unstable_by(|a, b| b.cmp(a));
         let removed_later = !later.is_empty();
         for index in later {
+            if self.secure_delete {
+                self.wipe_segment(index, 0, self.segment_size, false)?;
+            }
             self.remove_segment(index)?;
         }
         if removed_later {
@@ -525,6 +627,9 @@ impl WalStore for SegmentedStore {
         // back at the very offsets they had. An empty file that comes back
         // is harmless: the log ends where it starts.
         if at_cut {
+            if self.secure_delete {
+                self.wipe_segment(last_index, last_local, self.segment_size, false)?;
+            }
             let segment = self.segment_for_write(last_index)?;
             segment
                 .file
@@ -596,6 +701,23 @@ impl WalStore for SegmentedStore {
         // segment, and the one holding the most recent records, are always kept.
         let last_segment = written.saturating_sub(1) / self.segment_size;
         let keep_from = (new_head / self.segment_size).min(last_segment);
+
+        // Under secure delete, zero what stays of the dropped records in the
+        // segments that are kept (the start of the one holding the head),
+        // after the marker and before anything is removed.
+        if self.secure_delete {
+            let from = self.wipe_from.load(Ordering::Acquire);
+            let size = self.segment_size;
+            let mut index = from.max(keep_from.saturating_mul(size)) / size;
+            while index.saturating_mul(size) < new_head {
+                let start = index * size;
+                let lo = from.max(start) - start;
+                let hi = (new_head - start).min(size);
+                self.wipe_segment(index, lo, hi, true)?;
+                index += 1;
+            }
+        }
+
         let entries =
             fs::read_dir(&self.dir).map_err(|e| WalError::io("reading the log directory", e))?;
         for entry in entries {
@@ -604,6 +726,11 @@ impl WalStore for SegmentedStore {
                 continue;
             };
             if index < keep_from {
+                if self.secure_delete {
+                    let start = index.saturating_mul(self.segment_size);
+                    let from = self.wipe_from.load(Ordering::Acquire).max(start) - start;
+                    self.wipe_segment(index, from, self.segment_size, true)?;
+                }
                 // Drop our handle before unlinking — Windows refuses to remove a
                 // file that still has an open handle.
                 let _ = self.write_map().remove(&index);
@@ -613,9 +740,25 @@ impl WalStore for SegmentedStore {
             }
         }
 
+        if self.secure_delete {
+            let _ = self.wipe_from.fetch_max(new_head, Ordering::AcqRel);
+        }
         self.head.store(new_head, Ordering::Release);
         Ok(new_head)
     }
+}
+
+/// True when segment 0 in `dir` starts with the mark secure delete leaves.
+fn starts_wiped(dir: &Path) -> Result<bool> {
+    let file = match File::open(dir.join(segment_name(0))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(WalError::io("opening a log segment", error)),
+    };
+    let mut start = [0u8; WIPED_START.len()];
+    let got =
+        pread_fill(&file, 0, &mut start).map_err(|e| WalError::io("reading a log segment", e))?;
+    Ok(got == start.len() && start == WIPED_START)
 }
 
 /// The file name for segment `index`: zero-padded decimal, then `.wal`.
@@ -649,6 +792,8 @@ mod steps {
         DirectoryFlushed,
         /// A segment was set to a length and flushed.
         CutFlushed(u64, u64),
+        /// Bytes of a segment (from, to) were zeroed and flushed.
+        Wiped(u64, u64, u64),
     }
 
     thread_local! {
@@ -741,6 +886,191 @@ mod tests {
         let mut buf = [0u8; 40];
         assert_eq!(store.read_at(0, &mut buf).unwrap(), 40);
         assert_eq!(&buf[32..], &[2; 8]);
+    }
+
+    fn secure(dir: &Path, segment_size: u64) -> SegmentedStore {
+        SegmentedStore::open(dir, segment_size)
+            .unwrap()
+            .with_secure_delete(true)
+    }
+
+    /// A second name, in `links`, for segment `index`'s bytes: it shows what
+    /// removing the segment left in the blocks it pointed at.
+    fn link(dir: &Path, links: &Path, index: u64) -> PathBuf {
+        let to = links.join(format!("link-{index}"));
+        fs::hard_link(dir.join(segment_name(index)), &to).unwrap();
+        to
+    }
+
+    fn segment_bytes(dir: &Path, index: u64) -> Vec<u8> {
+        fs::read(dir.join(segment_name(index))).unwrap()
+    }
+
+    /// Dropping a prefix zeros the start of the segment that holds the new
+    /// head, then the segments it removes, whole; what follows the head
+    /// stays.
+    #[test]
+    fn test_secure_delete_zeros_the_dropped_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let store = secure(dir.path(), 16);
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        let removed = [
+            link(dir.path(), links.path(), 0),
+            link(dir.path(), links.path(), 1),
+        ];
+        let _ = steps::take();
+
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        let mut taken = steps::take();
+        assert_eq!(taken.remove(0), Step::Wiped(2, 0, 8));
+        taken.sort_unstable_by_key(|step| match *step {
+            Step::Wiped(index, ..) | Step::Removed(index) | Step::CutFlushed(index, _) => index,
+            Step::DirectoryFlushed => u64::MAX,
+        });
+        assert_eq!(taken, [Step::Wiped(0, 0, 16), Step::Wiped(1, 0, 16)]);
+
+        // Segment 0 keeps the mark, in case a crash stops the drop before
+        // the file is removed; nothing else of the records is left.
+        let mut first = fs::read(&removed[0]).unwrap();
+        assert_eq!(&first[..8], &WIPED_START);
+        first[..8].fill(0);
+        for left in [first, fs::read(&removed[1]).unwrap()] {
+            assert_eq!(left, [0; 16]);
+        }
+        let head = segment_bytes(dir.path(), 2);
+        assert_eq!(&head[..8], &[0; 8]);
+        assert_eq!(&head[8..], &[0xAB; 8]);
+        assert_eq!(segment_bytes(dir.path(), 3), [0xAB; 16]);
+
+        // A second drop wipes only what lies between the two heads.
+        let _ = steps::take();
+        assert_eq!(store.truncate_before(44).unwrap(), 44);
+        assert_eq!(steps::take(), [Step::Wiped(2, 8, 12)]);
+    }
+
+    /// A drop inside segment 0 marks its start, so that losing the head
+    /// marker afterwards stops the open instead of reading the log from 0.
+    #[test]
+    fn test_a_wiped_start_without_a_head_marker_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = secure(dir.path(), 64);
+            store.write_at(0, &[0xAB; 48]).unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.truncate_before(24).unwrap(), 24);
+        }
+        let bytes = segment_bytes(dir.path(), 0);
+        assert_eq!(&bytes[..8], &WIPED_START);
+        assert_eq!(&bytes[8..24], &[0; 16]);
+        assert_eq!(&bytes[24..], &[0xAB; 24]);
+        assert_eq!(
+            SegmentedStore::open(dir.path(), 64)
+                .unwrap()
+                .head()
+                .unwrap(),
+            24
+        );
+
+        fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+        assert!(matches!(
+            SegmentedStore::open(dir.path(), 64),
+            Err(WalError::Corruption { .. })
+        ));
+    }
+
+    /// Bytes dropped while secure delete was off, below a head an earlier
+    /// run recorded, are wiped by the first drop after it is turned on.
+    #[test]
+    fn test_secure_delete_wipes_what_an_earlier_run_left() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(dir.path(), 64).unwrap();
+            store.write_at(0, &[0xAB; 48]).unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.truncate_before(16).unwrap(), 16);
+        }
+        assert_eq!(segment_bytes(dir.path(), 0), [0xAB; 48]);
+        let store = secure(dir.path(), 64);
+        let _ = steps::take();
+        assert_eq!(store.truncate_before(32).unwrap(), 32);
+        assert_eq!(steps::take(), [Step::Wiped(0, 0, 32)]);
+        let bytes = segment_bytes(dir.path(), 0);
+        assert_eq!(&bytes[..8], &WIPED_START);
+        assert_eq!(&bytes[8..32], &[0; 24]);
+        assert_eq!(&bytes[32..], &[0xAB; 16]);
+    }
+
+    /// A cut zeros the segments it removes and the end of the one it lands
+    /// in, each flushed before the removal or shrink that frees it. A cut
+    /// leaves no mark: a log cut back to 0 is empty.
+    #[test]
+    fn test_secure_delete_zeros_what_a_cut_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let store = secure(dir.path(), 16);
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        let later = link(dir.path(), links.path(), 3);
+        let _ = steps::take();
+
+        store.truncate(36).unwrap();
+        assert_eq!(
+            steps::take(),
+            [
+                Step::Wiped(3, 0, 16),
+                Step::Removed(3),
+                Step::DirectoryFlushed,
+                Step::Wiped(2, 4, 16),
+                Step::CutFlushed(2, 4),
+            ]
+        );
+        assert_eq!(fs::read(&later).unwrap(), [0; 16]);
+        assert_eq!(segment_bytes(dir.path(), 2), [0xAB; 4]);
+
+        store.truncate(0).unwrap();
+        assert!(!dir.path().join(segment_name(0)).exists());
+    }
+
+    /// Without secure delete a removed segment's bytes are left as they were.
+    #[test]
+    fn test_without_secure_delete_a_drop_only_unlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let links = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        let removed = link(dir.path(), links.path(), 0);
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        assert_eq!(fs::read(&removed).unwrap(), [0xAB; 16]);
+        assert_eq!(segment_bytes(dir.path(), 2), [0xAB; 16]);
+    }
+
+    /// Through the log: once the records holding a value are dropped, no
+    /// segment file holds its bytes.
+    #[test]
+    fn test_a_dropped_record_is_in_no_segment() {
+        const SECRET: &[u8] = b"secret-value-0123456789";
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::WalConfig::new().with_secure_delete(true);
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        for _ in 0..10 {
+            let _ = wal.append(SECRET).unwrap();
+        }
+        let kept = wal.append(b"kept").unwrap();
+        wal.sync().unwrap();
+        let _ = wal.truncate_before(kept).unwrap();
+        for entry in fs::read_dir(dir.path()).unwrap() {
+            let bytes = fs::read(entry.unwrap().path()).unwrap();
+            assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET));
+        }
+        let records: Vec<Vec<u8>> = wal
+            .iter()
+            .unwrap()
+            .map(|r| r.unwrap().into_data())
+            .collect();
+        assert_eq!(records, [b"kept".to_vec()]);
     }
 
     fn dir_dirty(store: &SegmentedStore) -> bool {

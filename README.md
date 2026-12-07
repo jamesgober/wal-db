@@ -81,7 +81,7 @@ That flush is not the same call on every platform, and getting it wrong is silen
 
 ```toml
 [dependencies]
-wal-db = "1.4"
+wal-db = "1.5"
 ```
 
 <br>
@@ -259,7 +259,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.4", features = ["pack-io-2"] }
+wal-db = { version = "1.5", features = ["pack-io-2"] }
 ```
 
 ```rust
