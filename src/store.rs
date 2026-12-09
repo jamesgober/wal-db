@@ -44,6 +44,11 @@ use crate::error::{Result, WalError};
 ///   store ends first — that short read is how recovery detects a torn tail.
 /// - [`sync`](WalStore::sync) returns only once every prior write is durable.
 /// - [`truncate`](WalStore::truncate) discards everything at or after `len`.
+/// - A store that reads through a cache (buffered files) also implements
+///   [`synced_to`](WalStore::synced_to), so that a log opened over it writes
+///   again, and flushes, what may be in the cache and not on the medium. The
+///   default leaves the store as it was before 1.6: everything it holds is
+///   taken as durable.
 ///
 /// `Send + Sync` is required so the log can be shared across threads.
 ///
@@ -115,6 +120,45 @@ pub trait WalStore: Send + Sync {
     fn truncate_before(&self, _offset: u64) -> Result<u64> {
         self.head()
     }
+
+    /// The offset below which this store's bytes are known to be on stable
+    /// storage.
+    ///
+    /// Opening a log reads what the store holds, and a store over buffered
+    /// files reads through a cache. Bytes can be in that cache and not on the
+    /// disk: a process that stopped before it synced leaves them there, and
+    /// so does a failed flush, because an operating system may keep the pages
+    /// it could not write, mark them clean, and go on serving them (Linux
+    /// does). A later flush then has nothing to write and succeeds. So when a
+    /// log opens it writes again every record at or past this offset, and
+    /// flushes, before it treats what it read as durable.
+    ///
+    /// The default is [`len`](WalStore::len): everything the store holds is
+    /// taken as durable and nothing is written again. That is right for a
+    /// store with no cache between it and its medium, and it is how every
+    /// store behaved before 1.6. A store over buffered files returns the mark
+    /// it keeps (see [`mark_synced`](WalStore::mark_synced)), or `0` when it
+    /// keeps none: [`FileStore`] returns `0`, and a
+    /// [`SegmentedStore`](crate::SegmentedStore) returns its mark. A store
+    /// that returns less than `len` must accept a
+    /// [`write_at`](WalStore::write_at) over bytes it already holds.
+    fn synced_to(&self) -> Result<u64> {
+        self.len()
+    }
+
+    /// Record that every byte below `offset` is on stable storage, so the
+    /// next open has less to write again.
+    ///
+    /// The log calls this once it has flushed at open, and then as syncs
+    /// complete, each time another 8 MiB is durable. A store that keeps a
+    /// mark must keep it true: it may fall behind, which only costs the next
+    /// open more writes, but it must never say more than is on the disk. So
+    /// it lowers the mark, and flushes it, before
+    /// [`truncate`](WalStore::truncate) cuts below it. The default does
+    /// nothing.
+    fn mark_synced(&self, _offset: u64) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// A file-backed [`WalStore`]: the default storage for [`Wal::open`](crate::Wal::open).
@@ -126,6 +170,13 @@ pub trait WalStore: Send + Sync {
 /// barrier: `fdatasync` on Linux, `FlushFileBuffers` on Windows, and
 /// `fcntl(F_FULLFSYNC)` on macOS (macOS's `fsync` does not flush the drive's
 /// write cache), all through [`File::sync_data`].
+///
+/// A single file keeps no note of how far it was synced, so a log opened over
+/// one writes the whole file again and flushes it before it treats any record
+/// as durable (see [`WalStore::synced_to`]). That is one more sequential
+/// write of the log at every open. A [`SegmentedStore`](crate::SegmentedStore)
+/// keeps a mark and writes again only what lies past it, which is the better
+/// choice for a log that grows large.
 #[derive(Debug)]
 pub struct FileStore {
     file: File,
@@ -235,6 +286,13 @@ impl WalStore for FileStore {
             .metadata()
             .map_err(|e| WalError::io("reading log file metadata", e))?
             .len())
+    }
+
+    /// Always `0`. A single file has nowhere to keep a mark, so nothing in
+    /// it is known to be on the disk when it is opened, and the log writes
+    /// all of it again and flushes it.
+    fn synced_to(&self) -> Result<u64> {
+        Ok(0)
     }
 }
 

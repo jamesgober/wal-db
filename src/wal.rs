@@ -226,9 +226,16 @@ impl<S: WalStore> Wal<S> {
 
     /// Build a log over a custom [`WalStore`] with an explicit [`WalConfig`].
     ///
+    /// Before it returns, the open makes what it found durable: every record
+    /// at or past [`WalStore::synced_to`] is written again, unchanged, and
+    /// the store is flushed. A record can be readable and not on the disk,
+    /// after a process that stopped before it synced or after a flush that
+    /// failed, and a flush alone has nothing to write for it.
+    ///
     /// # Errors
     ///
-    /// - Any error the store returns while its existing contents are scanned.
+    /// - Any error the store returns while its existing contents are scanned,
+    ///   written again, or flushed.
     /// - [`WalError::Corruption`] under [`OpenPolicy::Strict`], when intact data
     ///   follows a damaged record. Nothing is cut.
     ///
@@ -246,6 +253,7 @@ impl<S: WalStore> Wal<S> {
     pub fn with_store_and_config(store: S, config: WalConfig) -> Result<Self> {
         let head = store.head()?;
         let recovered = recover(&store, &config, head)?;
+        settle(&store, head, recovered.end)?;
         Ok(Wal {
             tail: CacheAligned(AtomicU64::new(recovered.end)),
             store,
@@ -380,7 +388,15 @@ impl<S: WalStore> Wal<S> {
     /// is permanent for this handle: the operating system may have dropped the
     /// pages it could not write, so a retry could succeed without them. Every
     /// later sync covering anything not yet durable returns [`WalError::Io`].
-    /// Stop appending and reopen the log, so recovery decides what survived.
+    /// Stop appending and drop the handle.
+    ///
+    /// Opening the log again is safe, in the same process or the next one.
+    /// The records from the failed sync may still be readable without being
+    /// on the disk, so the open does not take what it reads on trust: it
+    /// writes again every record it cannot vouch for, flushes, and only then
+    /// treats the log as durable. If the device is still failing, that flush
+    /// fails and so does the open. The records whose sync failed may or may
+    /// not be in the log it finds; none of them was acknowledged.
     ///
     /// # Examples
     ///
@@ -967,6 +983,71 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
         end: offset,
         cut: physical.saturating_sub(offset),
     })
+}
+
+/// Make what the open scan found durable before the log says it is.
+///
+/// The scan read the store, and a store over buffered files reads through a
+/// cache. A record can be in the cache and not on the disk: appended by a
+/// process that stopped before it synced, or left behind by a flush that
+/// failed, after which the operating system may mark the pages clean and
+/// keep serving them. A flush alone does not help in that second case, since
+/// it has nothing to write. So every record the store cannot vouch for
+/// ([`WalStore::synced_to`]) is written again, as it was read, and then
+/// flushed. Either the bytes reach the disk, or the flush fails and so does
+/// the open.
+fn settle<S: WalStore>(store: &S, head: u64, end: u64) -> Result<()> {
+    let from = store.synced_to()?.max(head);
+    if from < end {
+        write_again(store, from, end)?;
+        store.sync()?;
+    }
+    // Everything up to `end` is durable now. This also brings down a mark
+    // left above the end of the log.
+    store.mark_synced(end)
+}
+
+/// Write the bytes in `from..to` again, unchanged.
+fn write_again<S: WalStore>(store: &S, from: u64, to: u64) -> Result<()> {
+    const CHUNK: u64 = 1024 * 1024;
+    let mut buf = vec![0u8; (to - from).min(CHUNK) as usize];
+    let mut at = from;
+    while at < to {
+        let want = (to - at).min(CHUNK) as usize;
+        if store.read_at(at, &mut buf[..want])? < want {
+            return Err(WalError::io(
+                "reading the log back at open",
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the log ended before its last record",
+                ),
+            ));
+        }
+        store.write_at(at, &buf[..want])?;
+        at += want as u64;
+    }
+    #[cfg(all(test, not(loom)))]
+    rewrites::note(from, to);
+    Ok(())
+}
+
+/// The ranges an open wrote again on this thread, for the tests.
+#[cfg(all(test, not(loom)))]
+pub(crate) mod rewrites {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RANGES: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(from: u64, to: u64) {
+        RANGES.with(|ranges| ranges.borrow_mut().push((from, to)));
+    }
+
+    /// The ranges noted on this thread since the last call.
+    pub(crate) fn take() -> Vec<(u64, u64)> {
+        RANGES.with(|ranges| std::mem::take(&mut *ranges.borrow_mut()))
+    }
 }
 
 impl<S: WalStore> fmt::Debug for Wal<S> {
@@ -1616,5 +1697,136 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(drain(&wal).len(), THREADS * 50);
+    }
+
+    /// A store that vouches for its bytes up to a mark, as a store over
+    /// buffered files does, and counts its flushes.
+    #[derive(Default)]
+    struct Buffered {
+        inner: MemStore,
+        mark: std::sync::atomic::AtomicU64,
+        syncs: std::sync::atomic::AtomicU64,
+        fail_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl WalStore for &Buffered {
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+            self.inner.write_at(offset, bytes)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.inner.truncate(len)
+        }
+        fn sync(&self) -> Result<()> {
+            let _ = self.syncs.fetch_add(1, Ordering::SeqCst);
+            if self.fail_sync.load(Ordering::SeqCst) {
+                Err(WalError::io("flush", io::Error::other("injected")))
+            } else {
+                Ok(())
+            }
+        }
+        fn len(&self) -> Result<u64> {
+            self.inner.len()
+        }
+        fn synced_to(&self) -> Result<u64> {
+            Ok(self.mark.load(Ordering::SeqCst))
+        }
+        fn mark_synced(&self, offset: u64) -> Result<()> {
+            self.mark.store(offset, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Three records in `store`, appended and never synced. Returns their
+    /// LSNs and the end of the log.
+    fn three_unsynced(store: &Buffered) -> (Vec<u64>, u64) {
+        let wal = Wal::with_store(store).unwrap();
+        let lsns = [b"one".as_slice(), b"two", b"three"]
+            .iter()
+            .map(|record| wal.append(record).unwrap().get())
+            .collect();
+        let end = wal.len();
+        drop(wal);
+        store.mark.store(0, Ordering::SeqCst);
+        store.syncs.store(0, Ordering::SeqCst);
+        let _ = rewrites::take();
+        (lsns, end)
+    }
+
+    #[test]
+    fn test_an_open_writes_again_what_the_store_cannot_vouch_for() {
+        let store = Buffered::default();
+        let (lsns, end) = three_unsynced(&store);
+        store.mark.store(lsns[1], Ordering::SeqCst);
+
+        let wal = Wal::with_store(&store).unwrap();
+        assert_eq!(rewrites::take(), [(lsns[1], end)]);
+        assert_eq!(
+            store.syncs.load(Ordering::SeqCst),
+            1,
+            "written, then flushed"
+        );
+        assert_eq!(store.mark.load(Ordering::SeqCst), end);
+        assert_eq!(wal.iter().unwrap().count(), 3);
+
+        // Nothing has changed since: the next open has nothing to do.
+        drop(wal);
+        let _ = Wal::with_store(&store).unwrap();
+        assert!(rewrites::take().is_empty());
+        assert_eq!(store.syncs.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_an_open_with_no_mark_writes_the_whole_log_again() {
+        let store = Buffered::default();
+        let (_, end) = three_unsynced(&store);
+
+        let _ = Wal::with_store(&store).unwrap();
+        assert_eq!(rewrites::take(), [(0, end)]);
+    }
+
+    #[test]
+    fn test_an_open_is_refused_when_its_flush_fails() {
+        let store = Buffered::default();
+        let (_, _) = three_unsynced(&store);
+        store.fail_sync.store(true, Ordering::SeqCst);
+
+        assert!(matches!(Wal::with_store(&store), Err(WalError::Io { .. })));
+        assert_eq!(store.mark.load(Ordering::SeqCst), 0, "nothing was marked");
+    }
+
+    #[test]
+    fn test_a_torn_tail_is_cut_and_not_written_again() {
+        let store = Buffered::default();
+        let (_, end) = three_unsynced(&store);
+        store.inner.write_at(end, &[0xAB; 5]).unwrap();
+
+        let wal = Wal::with_store(&store).unwrap();
+        assert_eq!(wal.truncated_on_open(), 5);
+        assert_eq!(rewrites::take(), [(0, end)]);
+    }
+
+    #[test]
+    fn test_a_mark_past_the_end_of_the_log_is_brought_down() {
+        let store = Buffered::default();
+        let (_, end) = three_unsynced(&store);
+        store.mark.store(end + 1000, Ordering::SeqCst);
+
+        let _ = Wal::with_store(&store).unwrap();
+        assert!(rewrites::take().is_empty());
+        assert_eq!(store.mark.load(Ordering::SeqCst), end);
+    }
+
+    #[test]
+    fn test_a_store_that_vouches_for_everything_is_left_alone() {
+        let wal = Wal::with_store(MemStore::new()).unwrap();
+        wal.append(b"record").unwrap();
+        let image = wal.store().snapshot();
+        let _ = rewrites::take();
+
+        let _ = Wal::with_store(MemStore::from_bytes(image)).unwrap();
+        assert!(rewrites::take().is_empty());
     }
 }

@@ -135,6 +135,11 @@ impl WalStore for Disk {
     fn len(&self) -> wal_db::Result<u64> {
         Ok(self.state().cache.len() as u64)
     }
+
+    /// Nothing read through the cache is known to be on the disk.
+    fn synced_to(&self) -> wal_db::Result<u64> {
+        Ok(0)
+    }
 }
 
 /// Record `i`: 40, 237, 434, 631 ... bytes, so records share blocks unevenly.
@@ -334,4 +339,114 @@ fn test_no_acknowledged_record_is_lost_whichever_sync_fails() {
         }
     }
     assert!(lost.is_empty(), "{}", lost.join("\n"));
+}
+
+// ---------------------------------------------------------------------------
+// The stores that ship: what an open leaves on the disk.
+// ---------------------------------------------------------------------------
+
+/// The offset in a segmented log's `synced` file, if it has one.
+fn mark(log: &std::path::Path) -> Option<u64> {
+    let bytes = std::fs::read(log.join("synced")).ok()?;
+    assert_eq!(bytes.len(), 12, "the mark is 12 bytes");
+    Some(u64::from_le_bytes(bytes[..8].try_into().unwrap()))
+}
+
+/// Every file under `dir`, by name, with its bytes.
+fn files(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+    let mut found: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn test_a_segmented_log_marks_how_far_it_is_synced_when_it_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let wal = Wal::open_segmented(&log, 512).unwrap();
+    let lsns: Vec<_> = (0..4)
+        .map(|i| wal.append_and_sync(&payload(i)).unwrap())
+        .collect();
+    let end = wal.len();
+    drop(wal);
+    assert_eq!(mark(&log), None, "a new log has no mark until it has grown");
+
+    let wal = Wal::open_segmented(&log, 512).unwrap();
+    assert_eq!(mark(&log), Some(end));
+    assert_eq!(wal.iter().unwrap().count(), 4);
+
+    // A cut below the mark brings it down with it.
+    wal.truncate_after(lsns[1]).unwrap();
+    assert_eq!(mark(&log), Some(lsns[2].get()));
+    let _ = wal.append_and_sync(&payload(2)).unwrap();
+    drop(wal);
+
+    let wal = Wal::open_segmented(&log, 512).unwrap();
+    assert_eq!(mark(&log), Some(wal.len()));
+    assert_eq!(wal.iter().unwrap().count(), 3);
+}
+
+/// Writing the records again at open changes nothing in them.
+#[test]
+fn test_an_open_leaves_every_byte_of_the_log_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let single = dir.path().join("single");
+    std::fs::create_dir(&single).unwrap();
+    let wal = Wal::open(single.join("log.wal")).unwrap();
+    for i in 0..6 {
+        let _ = wal.append_and_sync(&payload(i)).unwrap();
+    }
+    drop(wal);
+    let before = files(&single);
+    drop(Wal::open(single.join("log.wal")).unwrap());
+    assert_eq!(files(&single), before);
+    assert_eq!(
+        before.len(),
+        1,
+        "nothing is added next to a single-file log"
+    );
+
+    let segmented = dir.path().join("segmented");
+    let wal = Wal::open_segmented(&segmented, 512).unwrap();
+    for i in 0..6 {
+        let _ = wal.append_and_sync(&payload(i)).unwrap();
+    }
+    drop(wal);
+    let before = files(&segmented);
+    drop(Wal::open_segmented(&segmented, 512).unwrap());
+    let mut after = files(&segmented);
+    after.retain(|(name, _)| name != "synced");
+    assert_eq!(after, before);
+}
+
+/// While a log runs, the mark follows it: after 8 MiB has been synced there
+/// is one, without any reopen.
+#[test]
+fn test_the_mark_moves_up_while_the_log_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    let wal = Wal::open_segmented(&log, 1024 * 1024).unwrap();
+    let record = vec![0x5A; 1024 * 1024 - 8];
+    for _ in 0..7 {
+        let _ = wal.append_and_sync(&record).unwrap();
+    }
+    assert_eq!(mark(&log), None, "7 MiB is not yet 8");
+    let _ = wal.append_and_sync(&record).unwrap();
+    assert_eq!(mark(&log), Some(8 * 1024 * 1024));
+    let _ = wal.append_and_sync(&record).unwrap();
+    assert_eq!(
+        mark(&log),
+        Some(8 * 1024 * 1024),
+        "the next one is at 16 MiB"
+    );
 }
