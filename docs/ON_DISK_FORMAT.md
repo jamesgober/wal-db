@@ -136,6 +136,11 @@ Recovery returns every record up to the first stop and no partial record. A log
 opened for appending truncates anything beyond the last intact record, so the
 next append lands on a clean boundary.
 
+Since 1.6 a log opened for appending then writes again, unchanged, the records
+it read and cannot show to be on stable storage, and flushes them: the whole
+file for a single-file log, and what lies past the `synced` mark for a
+segmented one (see below). The bytes on disk are the same before and after.
+
 ### Torn writes
 
 A crash partway through an append leaves either too few bytes to form a record
@@ -214,7 +219,9 @@ is written into it.
 
 Since 1.4 an open flushes every existing segment before recovery reads it (a
 process that stopped without syncing may have left bytes only in the page
-cache), and a sync flushes every segment written since its last flush.
+cache), and a sync flushes every segment written since its last flush. Since
+1.6 an open also writes again what lies past the `synced` mark before it
+flushes, for the pages a failed flush left clean in the cache.
 
 ### Prefix truncation and the `head` marker
 
@@ -261,6 +268,37 @@ nothing is deleted. (Before 1.4 the default open read from 0, found nothing,
 and cut the whole log.) A reader that does not understand the `head` file
 ignores it entirely (it is not a `.wal` segment), which is correct only for logs
 that never had a prefix dropped.
+
+### The `synced` mark
+
+Since 1.6 the directory may hold a file named `synced`: 12 bytes, laid out like
+the `head` marker, an offset as a `u64` (LE) followed by the CRC32C of those 8
+bytes. Every byte of the log below that offset is on stable storage. It is a
+lower bound, not the end of the log: records past it may be durable too.
+
+It is there for the open. What an open reads comes through the operating
+system's cache, and a record can be in the cache without being on the disk:
+appended by a process that stopped before it synced, or left by a flush that
+failed, after which the system may mark the pages clean and keep serving them.
+A flush has nothing to write for such pages. So the open writes again every
+record from the mark (or from the head, if that is higher) to the end of the
+log, unchanged, flushes, and then sets the mark to the end of the log. Without a
+mark, or with one that is short or fails its checksum, the whole log is written
+again.
+
+A writer moves the mark up after a successful sync, each time another 8 MiB of
+the log is durable, and brings it down, flushed, before it cuts the log below
+it (suffix truncation, or the cut of a damaged tail at open). The file is
+written in place and flushed, not renamed into place: a lowered mark has to be
+on the disk before the cut, and a rename is not durable on every platform when
+it returns. A write of the mark torn by a power loss fails the checksum and
+reads as no mark.
+
+A reader before 1.6 ignores the file. A writer before 1.6 does not maintain it:
+appending with one leaves the mark low, which is safe, but cutting the log below
+the mark with one leaves it too high until the next open by 1.6 or later. Do not
+go back to an older version for writing and then forward again without that in
+mind. A single-file log has no mark and is written again in full at every open.
 
 ### Secure delete (since 1.5)
 

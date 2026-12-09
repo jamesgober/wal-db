@@ -75,13 +75,15 @@ That flush is not the same call on every platform, and getting it wrong is silen
 | Windows  | `FlushFileBuffers` |
 | macOS    | `fcntl(F_FULLFSYNC)` — **not** plain `fsync`, which leaves data in the drive's write cache |
 
+When `sync` returns an error the records are not durable, and the handle stops acknowledging anything. Drop it and open the log again. The open does not take what it reads on trust: after a failed flush an operating system can keep serving pages it never wrote. So it writes again every record it cannot vouch for, flushes, and only then treats the log as durable. If the device is still failing, the open fails.
+
 <br>
 
 ## Installation
 
 ```toml
 [dependencies]
-wal-db = "1.5"
+wal-db = "1.6"
 ```
 
 <br>
@@ -259,7 +261,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.5", features = ["pack-io-2"] }
+wal-db = { version = "1.6", features = ["pack-io-2"] }
 ```
 
 ```rust
