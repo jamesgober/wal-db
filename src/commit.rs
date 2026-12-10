@@ -46,6 +46,10 @@ pub(crate) struct Commit {
 struct State {
     /// Highest offset below which every byte is written (no gaps).
     committed: u64,
+    /// Where the last record below `committed` starts, if there is one. The
+    /// open scan knows it, and every completed write is one record, so it is
+    /// kept here for free and the last record can be read without a scan.
+    last: Option<u64>,
     /// Highest offset below which every byte is on stable storage.
     durable: u64,
     /// Completed writes that are not yet contiguous with `committed`, keyed by
@@ -84,10 +88,18 @@ struct State {
 impl Commit {
     /// Create a coordinator whose watermarks start at `recovered` — the end of
     /// the last intact record found on open.
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn new(recovered: u64) -> Self {
+        Commit::opened(recovered, None)
+    }
+
+    /// The same, for a log whose open scan found its last intact record
+    /// starting at `last`.
+    pub(crate) fn opened(recovered: u64, last: Option<u64>) -> Self {
         Commit {
             state: Mutex::new(State {
                 committed: recovered,
+                last,
                 durable: recovered,
                 pending: BTreeMap::new(),
                 syncing: false,
@@ -109,7 +121,7 @@ impl Commit {
     fn with_mark_every(recovered: u64, mark_every: u64) -> Self {
         Commit {
             mark_every,
-            ..Commit::new(recovered)
+            ..Commit::opened(recovered, None)
         }
     }
 
@@ -144,17 +156,24 @@ impl Commit {
         self.lock().committed
     }
 
+    /// Where the last record of the readable prefix starts, if it has one.
+    pub(crate) fn last(&self) -> Option<u64> {
+        self.lock().last
+    }
+
     /// Reset both watermarks to `offset`, discarding any pending out-of-order
-    /// completions and clearing a poison.
+    /// completions and clearing a poison. `last` is where the record that
+    /// now ends the log starts.
     ///
     /// A failed flush is not cleared: only a reopen does that, so after one the
     /// durable watermark can move down here but never up.
     ///
     /// Used by truncation, which requires exclusive access: no append or sync may
     /// be in flight, so there is nothing to race with and no waiter to strand.
-    pub(crate) fn reset(&self, offset: u64) {
+    pub(crate) fn reset(&self, offset: u64, last: Option<u64>) {
         let mut state = self.lock();
         state.committed = offset;
+        state.last = last;
         state.durable = if state.flush_failed {
             state.durable.min(offset)
         } else {
@@ -305,8 +324,12 @@ impl State {
     /// any pending regions that are now contiguous.
     fn insert_region(&mut self, start: u64, end: u64) {
         if start == self.committed {
+            // Each region is one record, so the last one folded in is the
+            // last record of the prefix.
+            self.last = Some(start);
             self.committed = end;
             while let Some(next_end) = self.pending.remove(&self.committed) {
+                self.last = Some(self.committed);
                 self.committed = next_end;
             }
         } else {
@@ -343,6 +366,38 @@ mod tests {
         // Filling the gap merges both regions at once.
         commit.mark_written(0, 10);
         assert_eq!(commit.committed(), 25);
+    }
+
+    #[test]
+    fn test_the_last_record_follows_the_readable_prefix() {
+        let commit = Commit::new(0);
+        assert_eq!(commit.last(), None);
+        commit.mark_written(0, 10);
+        assert_eq!(commit.last(), Some(0));
+        // Written out of order: the prefix still ends with the record at 0.
+        commit.mark_written(25, 40);
+        assert_eq!(commit.last(), Some(0));
+        commit.mark_written(40, 44);
+        assert_eq!(commit.last(), Some(0));
+        // The gap fills, and the prefix now runs to the last of them.
+        commit.mark_written(10, 25);
+        assert_eq!(commit.last(), Some(40));
+        assert_eq!(commit.committed(), 44);
+
+        commit.reset(25, Some(10));
+        assert_eq!(commit.last(), Some(10));
+        commit.mark_written(25, 30);
+        assert_eq!(commit.last(), Some(25));
+    }
+
+    #[test]
+    fn test_a_failed_write_keeps_the_last_record_below_it() {
+        let commit = Commit::opened(30, Some(12));
+        assert_eq!(commit.last(), Some(12));
+        commit.mark_failed(30);
+        // A later record was written, but nothing reads past the gap.
+        commit.mark_written(50, 60);
+        assert_eq!(commit.last(), Some(12));
     }
 
     #[test]
@@ -443,7 +498,7 @@ mod tests {
         assert!(commit.sync_to(&store, 10).is_err());
 
         // A truncation back to 5 must not turn 5 into a durable offset.
-        commit.reset(5);
+        commit.reset(5, None);
         assert!(matches!(
             commit.sync_to(&store, 5),
             Err(WalError::Io { .. })
@@ -590,7 +645,7 @@ mod tests {
         commit.sync_to(&store, 120).unwrap();
         assert_eq!(store.marks(), [120]);
 
-        commit.reset(50);
+        commit.reset(50, None);
         commit.mark_written(50, 140);
         commit.sync_to(&store, 140).unwrap();
         assert_eq!(store.marks(), [120], "90 bytes past the cut is not yet 100");
