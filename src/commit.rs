@@ -69,6 +69,16 @@ struct State {
     /// The offset last given to [`WalStore::mark_synced`]: never above
     /// `durable`.
     marked: u64,
+    /// How many times the store has changed in a way no record's sync is
+    /// waiting for: once for the open, which leaves directory names to the
+    /// first sync, and once for each dropped prefix that removed files.
+    changes: u64,
+    /// What `changes` was when the last flush that succeeded began. While it
+    /// is behind `changes`, a sync reaches the store even when every record
+    /// is already durable. A count and not a flag, so a change made while a
+    /// flush runs is left for the next one, and a caller that needs the
+    /// flush in flight waits for it.
+    flushed: u64,
 }
 
 impl Commit {
@@ -85,6 +95,8 @@ impl Commit {
                 poison: None,
                 flush_failed: false,
                 marked: recovered,
+                changes: 1,
+                flushed: 0,
             }),
             cond: Condvar::new(),
             mark_every: MARK_EVERY,
@@ -166,17 +178,30 @@ impl Commit {
         self.cond.notify_all();
     }
 
+    /// Record that the store changed in a way no record's sync is waiting
+    /// for (a dropped prefix removed files), so the next sync reaches the
+    /// store even with nothing appended.
+    pub(crate) fn note_unflushed(&self) {
+        self.lock().changes += 1;
+    }
+
     /// Flush the store now, outside the group-commit protocol (for a
     /// truncation, with writers quiesced). A failure is permanent for this
     /// handle, as in [`sync_to`](Self::sync_to); after an earlier failure it
     /// fails at once.
     pub(crate) fn sync_now<S: WalStore>(&self, store: &S) -> Result<()> {
-        if self.lock().flush_failed {
-            return Err(failed());
-        }
+        let changes = {
+            let state = self.lock();
+            if state.flush_failed {
+                return Err(failed());
+            }
+            state.changes
+        };
         let result = store.sync();
-        if result.is_err() {
-            self.lock().flush_failed = true;
+        let mut state = self.lock();
+        match result {
+            Ok(()) => state.flushed = state.flushed.max(changes),
+            Err(_) => state.flush_failed = true,
         }
         result
     }
@@ -190,6 +215,11 @@ impl Commit {
     /// the durable watermark returns [`WalError::Io`] until the log is
     /// reopened; waiters must not retry the flush, because a retry can
     /// succeed without the data.
+    ///
+    /// A target that is already durable returns at once, with one exception:
+    /// while the store has something left to flush that no record is waiting
+    /// for (see `State::changes`), the call flushes the store first, through
+    /// the same leader election, so the store still has one syncer at a time.
     pub(crate) fn sync_to<S: WalStore>(&self, store: &S, target: u64) -> Result<()> {
         let mut state = self.lock();
         loop {
@@ -201,7 +231,7 @@ impl Commit {
                     ));
                 }
             }
-            if state.durable >= target {
+            if state.durable >= target && state.flushed >= state.changes {
                 return Ok(());
             }
             if state.flush_failed {
@@ -213,6 +243,7 @@ impl Commit {
                 // not just up to `target`, so one syscall serves later callers too.
                 state.syncing = true;
                 let flush_to = state.committed;
+                let changes = state.changes;
                 let mark = flush_to.saturating_sub(state.marked) >= self.mark_every;
                 drop(state);
 
@@ -230,6 +261,9 @@ impl Commit {
                     Ok(()) => {
                         if state.durable < flush_to {
                             state.durable = flush_to;
+                        }
+                        if state.flushed < changes {
+                            state.flushed = changes;
                         }
                         if mark {
                             state.marked = flush_to;
@@ -514,6 +548,9 @@ mod tests {
         commit.sync_to(&store, 10).unwrap();
         store.fail_sync.store(true, Ordering::SeqCst);
         commit.sync_to(&store, 10).unwrap();
+
+        commit.note_unflushed();
+        assert!(commit.sync_to(&store, 10).is_err());
     }
 
     /// A flush made for a truncation counts: it leaves nothing for the next

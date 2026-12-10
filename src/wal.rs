@@ -421,9 +421,6 @@ impl<S: WalStore> Wal<S> {
     /// ```
     pub fn sync(&self) -> Result<()> {
         let target = self.tail.0.load(Ordering::Acquire);
-        if target == 0 {
-            return Ok(());
-        }
         self.commit.sync_to(&self.store, target)
     }
 
@@ -778,7 +775,10 @@ impl<S: WalStore> Wal<S> {
             let _ = self.record_end(at)?;
         }
         let new_head = self.store.truncate_before(at)?;
-        self.head.store(new_head, Ordering::Release);
+        if self.head.swap(new_head, Ordering::AcqRel) != new_head {
+            // Files may be gone whose removal no record is waiting to flush.
+            self.commit.note_unflushed();
+        }
         Ok(Lsn::new(new_head))
     }
 
