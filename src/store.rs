@@ -84,6 +84,13 @@ pub trait WalStore: Send + Sync {
     ///
     /// Returns only once the data will survive a power loss. This is the
     /// durability barrier the whole log rests on.
+    ///
+    /// The log calls this for every sync that has records to flush. It also
+    /// calls it with nothing written since the last call: once after every
+    /// open, on the first [`Wal::sync`](crate::Wal::sync), and again after a
+    /// [`truncate_before`](WalStore::truncate_before) that moved the head. A
+    /// store over files may have names left to flush from its open, or
+    /// from the files it removed.
     fn sync(&self) -> Result<()>;
 
     /// The current size of the store in bytes.

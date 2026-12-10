@@ -388,6 +388,14 @@ impl<S: WalStore> Wal<S> {
     /// durability barrier. Concurrent calls coalesce into a single fsync, so the
     /// flush cost is shared by everyone committing at the same time.
     ///
+    /// The first sync of every open reaches the store even when nothing was
+    /// appended. An open leaves the names of the log's file or directories
+    /// to be flushed by the first sync, so opening a log and syncing it
+    /// pays for them up front, and the sync that carries the first record
+    /// has only the record to flush. The same goes for the first sync after
+    /// a [`truncate_before`](Wal::truncate_before) that removed files. After
+    /// that, a sync with nothing new returns at once.
+    ///
     /// # Errors
     ///
     /// Returns [`WalError::Io`] if the flush fails, or [`WalError::Corruption`]
