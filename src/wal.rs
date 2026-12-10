@@ -1344,7 +1344,7 @@ mod tests {
     use std::thread;
 
     use super::*;
-    use crate::store::MemStore;
+    use crate::store::{MemStore, dir_flushes};
 
     fn drain(wal: &Wal<MemStore>) -> Vec<Vec<u8>> {
         wal.iter()
@@ -1836,5 +1836,182 @@ mod tests {
 
         let _ = Wal::with_store(MemStore::from_bytes(image)).unwrap();
         assert!(rewrites::take().is_empty());
+    }
+
+    /// A store that counts the flushes it is asked for.
+    #[derive(Default)]
+    struct Counting {
+        inner: MemStore,
+        syncs: std::sync::atomic::AtomicUsize,
+    }
+
+    impl WalStore for Counting {
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+            self.inner.write_at(offset, bytes)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.inner.truncate(len)
+        }
+        fn sync(&self) -> Result<()> {
+            let _ = self.syncs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn len(&self) -> Result<u64> {
+            self.inner.len()
+        }
+    }
+
+    fn syncs(wal: &Wal<Counting>) -> usize {
+        wal.store.syncs.load(Ordering::SeqCst)
+    }
+
+    /// The first sync of an open reaches the store even with nothing
+    /// appended, an empty log included: the store may have left work for
+    /// it. Once. After that a sync with nothing new does not reach the store.
+    #[test]
+    fn test_the_first_sync_of_an_open_reaches_the_store_with_nothing_appended() {
+        let wal = Wal::with_store(Counting::default()).unwrap();
+        assert_eq!(syncs(&wal), 0);
+        wal.sync().unwrap();
+        assert_eq!(syncs(&wal), 1);
+        wal.sync().unwrap();
+        wal.sync().unwrap();
+        assert_eq!(syncs(&wal), 1, "nothing is left, so the store is not asked");
+
+        let _ = wal.append(b"record").unwrap();
+        wal.sync().unwrap();
+        assert_eq!(syncs(&wal), 2);
+        wal.sync().unwrap();
+        assert_eq!(syncs(&wal), 2);
+    }
+
+    /// A sync that carried a record did the open's work too.
+    #[test]
+    fn test_a_sync_that_carried_a_record_leaves_nothing_for_one_that_does_not() {
+        let wal = Wal::with_store(Counting::default()).unwrap();
+        let _ = wal.append_and_sync(b"record").unwrap();
+        assert_eq!(syncs(&wal), 1);
+        wal.sync().unwrap();
+        assert_eq!(syncs(&wal), 1);
+    }
+
+    /// Leave a segmented log at `path` that holds a record and whose next
+    /// open has nothing to write again. Such an open flushes nothing but
+    /// what it writes itself, and leaves both directory names to the first
+    /// sync. (An open that does write records again flushes them, and the
+    /// names with them, before it returns.)
+    fn a_log_with_nothing_to_write_again(path: &Path) {
+        {
+            let wal = Wal::open_segmented(path, 1 << 16).unwrap();
+            let _ = wal.append_and_sync(b"first").unwrap();
+        }
+        // This open writes the record again and marks the log synced to
+        // its end.
+        drop(Wal::open_segmented(path, 1 << 16).unwrap());
+    }
+
+    /// The directory names an open leaves to the first sync can be paid for
+    /// before the first record: a sync with nothing appended flushes them,
+    /// and the sync that carries the record then flushes no directory.
+    #[test]
+    fn test_a_sync_with_nothing_appended_flushes_the_names_the_open_left() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        a_log_with_nothing_to_write_again(&path);
+
+        let wal = Wal::open_segmented(&path, 1 << 16).unwrap();
+        drop(dir_flushes::take());
+        wal.sync().unwrap();
+        assert_eq!(
+            dir_flushes::take(),
+            [path.clone(), root.path().to_path_buf()]
+        );
+        wal.sync().unwrap();
+        assert!(dir_flushes::take().is_empty(), "once");
+
+        let _ = wal.append(b"second").unwrap();
+        wal.sync().unwrap();
+        assert!(dir_flushes::take().is_empty(), "paid for already");
+    }
+
+    /// The same for a log that is new: its directory's name is flushed by a
+    /// sync with nothing appended. The first record then makes the first
+    /// segment, whose name is the only one left to flush.
+    #[test]
+    fn test_a_new_segmented_log_can_be_synced_before_its_first_record() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        let wal = Wal::open_segmented(&path, 1 << 16).unwrap();
+        drop(dir_flushes::take());
+
+        wal.sync().unwrap();
+        assert_eq!(
+            dir_flushes::take(),
+            [path.clone(), root.path().to_path_buf()]
+        );
+
+        let _ = wal.append_and_sync(b"first").unwrap();
+        assert_eq!(dir_flushes::take(), [path]);
+    }
+
+    /// What 1.6.1 promised stays: without the early sync, the one that
+    /// carries the first record of an open flushes both names itself.
+    #[test]
+    fn test_a_sync_that_carries_a_record_still_flushes_the_names() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        a_log_with_nothing_to_write_again(&path);
+
+        let wal = Wal::open_segmented(&path, 1 << 16).unwrap();
+        drop(dir_flushes::take());
+        let _ = wal.append_and_sync(b"second").unwrap();
+        assert_eq!(dir_flushes::take(), [path, root.path().to_path_buf()]);
+    }
+
+    /// A new single-file log: the file's name is flushed by a sync with
+    /// nothing appended.
+    #[test]
+    fn test_a_new_single_file_log_can_be_synced_before_its_first_record() {
+        let root = tempfile::tempdir().unwrap();
+        let wal = Wal::open(root.path().join("log.wal")).unwrap();
+        drop(dir_flushes::take());
+
+        wal.sync().unwrap();
+        assert_eq!(dir_flushes::take(), [root.path().to_path_buf()]);
+
+        let _ = wal.append_and_sync(b"first").unwrap();
+        assert!(dir_flushes::take().is_empty());
+    }
+
+    /// Dropping a prefix removes segment files. A sync with nothing
+    /// appended flushes the removals; it does not wait for the next record.
+    #[test]
+    fn test_a_sync_after_a_dropped_prefix_flushes_the_removals() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        let wal = Wal::open_segmented(&path, 32).unwrap();
+        for i in 0..10 {
+            let _ = wal.append(format!("record {i}").as_bytes()).unwrap();
+        }
+        let checkpoint = wal.append(b"checkpoint").unwrap();
+        wal.sync().unwrap();
+
+        let head = wal.truncate_before(checkpoint).unwrap();
+        assert!(head.get() > 0);
+        drop(dir_flushes::take());
+
+        wal.sync().unwrap();
+        assert_eq!(dir_flushes::take(), [path]);
+        wal.sync().unwrap();
+        assert!(dir_flushes::take().is_empty(), "once");
+
+        // A drop that moves nothing leaves nothing to flush.
+        let _ = wal.truncate_before(checkpoint).unwrap();
+        drop(dir_flushes::take());
+        wal.sync().unwrap();
+        assert!(dir_flushes::take().is_empty());
     }
 }

@@ -497,6 +497,54 @@ mod tests {
         assert!(store.marks().is_empty());
     }
 
+    /// With every record durable, the first sync of an open still reaches
+    /// the store, once. After that the store is asked again only when
+    /// something changed that no record is waiting for.
+    #[test]
+    fn test_a_sync_with_no_record_reaches_the_store_while_something_is_left() {
+        let store = Marks::default();
+        let commit = Commit::new(10);
+
+        // The store fails: the only way to see that it was reached.
+        store.fail_sync.store(true, Ordering::SeqCst);
+        let commit_failing = Commit::new(10);
+        assert!(commit_failing.sync_to(&store, 10).is_err());
+
+        store.fail_sync.store(false, Ordering::SeqCst);
+        commit.sync_to(&store, 10).unwrap();
+        store.fail_sync.store(true, Ordering::SeqCst);
+        commit.sync_to(&store, 10).unwrap();
+    }
+
+    /// A flush made for a truncation counts: it leaves nothing for the next
+    /// sync that carries no record.
+    #[test]
+    fn test_a_flush_outside_group_commit_leaves_nothing_for_the_next_sync() {
+        let store = Marks::default();
+        let commit = Commit::new(10);
+        commit.sync_now(&store).unwrap();
+
+        store.fail_sync.store(true, Ordering::SeqCst);
+        commit.sync_to(&store, 10).unwrap();
+    }
+
+    /// The first flush of an open fails with no record waiting. That is a
+    /// failed flush like any other: the handle promises nothing again.
+    #[test]
+    fn test_a_failed_first_flush_with_no_record_fails_the_handle() {
+        let store = FailsOnce {
+            inner: MemStore::new(),
+            failed: std::sync::atomic::AtomicBool::new(false),
+        };
+        let commit = Commit::new(10);
+        assert!(commit.sync_to(&store, 10).is_err());
+        // The store would succeed now. It is not asked again.
+        assert!(matches!(
+            commit.sync_to(&store, 10),
+            Err(WalError::Io { .. })
+        ));
+    }
+
     #[test]
     fn test_after_a_truncation_the_count_starts_at_the_cut() {
         let store = Marks::default();
