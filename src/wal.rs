@@ -699,8 +699,9 @@ impl<S: WalStore> Wal<S> {
     /// every record it is `None`. With other threads appending, it is the
     /// last record at some moment during the call.
     ///
-    /// Only that one record is read. Damage that reaches another record of an
-    /// open log is found by reading that record, not by this call.
+    /// Only that one record is read. `last` is not a check of the whole log;
+    /// a full [`iter`](Wal::iter) is. Damage that reaches another record of
+    /// an open log is found by reading that record, not by this call.
     ///
     /// # Errors
     ///

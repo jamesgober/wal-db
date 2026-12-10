@@ -575,8 +575,9 @@ It works the same on a single file, a segmented log and a custom
 [`WalStore`](#walstore), which needs nothing new for it. Nothing is stored on
 disk for it.
 
-Only that one record is read. Damage that reaches another record of an open
-log is found by reading that record, not by this call.
+Only that one record is read. `last` is not a check of the whole log; a full
+[`iter`](#waliter) is. Damage that reaches another record of an open log is
+found by reading that record, not by this call.
 
 **Returns** `Ok(Some(record))`, `Ok(None)` for a log with no record,
 [`WalError::Io`](#walerror) if the read fails, or

@@ -37,7 +37,8 @@ One new method. Nothing on disk changes and nothing else moved.
   nothing new for it. Appending costs what it did.
 
 What it does not change: opening a log still reads all of it from the head.
-`last` saves the second walk, not the first.
+`last` saves the second walk, not the first. And it reads one record: it is
+not a check of the whole log. A full `iter` is.
 
 ---
 
