@@ -114,7 +114,10 @@ pub struct SegmentedStore {
     /// flushed. Set at open too: a sync must also cover names left unflushed by
     /// a process that stopped before flushing them.
     dir_dirty: AtomicBool,
-    /// This store created the log directory, whose own name lives in its parent.
+    /// The log directory's own name lives in its parent, which the next sync
+    /// has to flush. Set at every open, not only by the one that made the
+    /// directory: that open may have failed, or its process stopped, before
+    /// any sync, and a later open cannot tell.
     parent_dirty: AtomicBool,
     /// Dropped bytes are overwritten with zeros, and flushed, before their
     /// segment is removed or cut.
@@ -161,6 +164,10 @@ impl SegmentedStore {
     /// stopped without syncing may have left bytes only in the page cache, and
     /// recovery must not trust what a power loss could still take away.
     ///
+    /// Directories missing above `dir` are created, and the name of each one
+    /// made is flushed here. The name of `dir` itself is flushed by the first
+    /// [`sync`](WalStore::sync) of every open, whichever open made it.
+    ///
     /// # Errors
     ///
     /// - [`WalError::Io`] if `segment_size` is zero, or if the directory or a
@@ -176,8 +183,16 @@ impl SegmentedStore {
             ));
         }
         let dir = dir.as_ref().to_path_buf();
-        let created = !dir.is_dir();
+        let made_above = missing_above(&dir);
         fs::create_dir_all(&dir).map_err(|e| WalError::io("creating the log directory", e))?;
+        // The names of the directories made on the way are flushed here,
+        // before anything else can fail: the next open would find them in
+        // place and could not tell that they were never flushed. The log
+        // directory's own name is left to the first sync, at every open.
+        for made in &made_above {
+            sync_dir(&parent_dir(made))
+                .map_err(|e| WalError::io("flushing a directory above the log", e))?;
+        }
 
         // Every segment, by index, with its file length.
         let mut found: Vec<(u64, u64)> = Vec::new();
@@ -263,7 +278,7 @@ impl SegmentedStore {
             max_written: AtomicU64::new(total_len),
             head: AtomicU64::new(head),
             dir_dirty: AtomicBool::new(true),
-            parent_dirty: AtomicBool::new(created),
+            parent_dirty: AtomicBool::new(true),
             secure_delete: false,
             wipe_from: AtomicU64::new(lowest.saturating_mul(segment_size)),
             synced: AtomicU64::new(synced),
@@ -467,6 +482,21 @@ impl SegmentedStore {
         }
         Ok(())
     }
+}
+
+/// The directories above `dir` that do not exist yet, outermost first: the
+/// ones `create_dir_all(dir)` will make besides `dir` itself.
+fn missing_above(dir: &Path) -> Vec<PathBuf> {
+    let mut missing: Vec<PathBuf> = dir
+        .ancestors()
+        .skip(1)
+        .take_while(|above| {
+            !above.as_os_str().is_empty() && !fs::metadata(above).is_ok_and(|m| m.is_dir())
+        })
+        .map(Path::to_path_buf)
+        .collect();
+    missing.reverse();
+    missing
 }
 
 /// A marker file's bytes: `[offset: u64][crc32c(offset): u32]`, checksummed

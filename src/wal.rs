@@ -160,10 +160,18 @@ impl Wal<crate::segment::SegmentedStore> {
     /// boundaries freely — while keeping each file bounded for recovery and
     /// archival. Records larger than a segment simply occupy several.
     ///
+    /// Any directory missing above `dir` is created too. The open flushes
+    /// the name of each directory it makes above `dir`, and the first
+    /// [`sync`](Wal::sync) of every open flushes the name of `dir` itself, so
+    /// the path to an acknowledged record is as durable as the record. If a
+    /// process stops between making a directory above `dir` and flushing its
+    /// name, a later open cannot tell; create and flush the path yourself
+    /// where that matters.
+    ///
     /// # Errors
     ///
     /// Returns [`WalError::Io`] if `segment_size` is zero or the directory cannot
-    /// be opened or scanned.
+    /// be created, scanned or flushed.
     ///
     /// # Examples
     ///
