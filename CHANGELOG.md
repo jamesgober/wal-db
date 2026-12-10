@@ -18,6 +18,45 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.6.2] - 2026-12-10
+
+A sync before the first record now does the work the open left for it.
+Nothing on disk changes and no API moved.
+
+### Fixed
+
+- **A sync with nothing appended did not flush what the open left.** An open
+  leaves the names of the log's file or directories to be flushed by the
+  first sync, and the docs say the first sync of every open flushes them. A
+  sync with nothing appended since the open returned before it reached the
+  store, so the names waited for the sync that carried the first record. No
+  acknowledged record was at risk, since that sync flushed the names before
+  it returned. But there was no way to pay for them ahead of the first
+  record, or to make a new, empty log durable. Now the first sync of every
+  open reaches the store whether or not anything was appended, through the
+  same group commit as any other, so the store still has one flush at a time.
+- **After `truncate_before`, the removed segments waited for the next
+  record.** The directory flush that makes the removals durable now happens
+  on the next sync, with or without a record.
+
+### Changed
+
+- A custom `WalStore` sees one more `sync` call per open when the caller
+  syncs before appending, and one after a `truncate_before` that moved the
+  head. A store written to the trait needs no change.
+- If that first flush fails, the handle is failed like after any other
+  failed sync, and later syncs return the error until the log is reopened.
+
+Cost, measured: a sync with nothing new on a log that has been synced since
+its open does not reach the store, and takes about 9.5 ns before and after.
+The sync of a log that is still empty used to return before taking the
+commit lock; it now takes it like every other, about 9 ns. On Linux (ext4)
+the two directory flushes of a segmented log took about 9 ms, and that time
+moved from the first record's sync to the sync before it, as intended. On
+Windows no directory is flushed, so nothing moves there.
+
+---
+
 ## [1.6.1] - 2026-12-09
 
 One durability fix, for the directories a segmented log's open makes. Nothing
@@ -876,7 +915,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.1...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.2...HEAD
+[1.6.2]: https://github.com/jamesgober/wal-db/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/jamesgober/wal-db/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jamesgober/wal-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/wal-db/compare/v1.4.2...v1.5.0

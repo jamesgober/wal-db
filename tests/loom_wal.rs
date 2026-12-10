@@ -138,3 +138,31 @@ fn loom_group_commit_coalesces_and_is_durable() {
         assert_eq!(wal.iter().unwrap().count(), 2);
     });
 }
+
+/// Two threads sync a log with nothing appended. The first sync of an open
+/// reaches the store even then. Whatever the interleaving it does so once,
+/// and neither caller returns before that flush has finished.
+#[test]
+fn loom_first_sync_with_nothing_appended_flushes_once() {
+    loom::model(|| {
+        let fsyncs = Arc::new(AtomicUsize::new(0));
+        let wal = Arc::new(Wal::with_store(LoomStore::new(Arc::clone(&fsyncs))).unwrap());
+
+        let w1 = Arc::clone(&wal);
+        let f1 = Arc::clone(&fsyncs);
+        let t1 = loom::thread::spawn(move || {
+            w1.sync().unwrap();
+            assert_eq!(f1.load(Ordering::SeqCst), 1);
+        });
+        let w2 = Arc::clone(&wal);
+        let f2 = Arc::clone(&fsyncs);
+        let t2 = loom::thread::spawn(move || {
+            w2.sync().unwrap();
+            assert_eq!(f2.load(Ordering::SeqCst), 1);
+        });
+
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(fsyncs.load(Ordering::SeqCst), 1);
+    });
+}

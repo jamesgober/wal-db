@@ -293,6 +293,15 @@ log directory too, which is where the log directory's own name lives (since
 1.6.1 at every open; before that only on the handle whose open had made the
 directory). Those steps are no-ops on Windows, where NTFS journals metadata.
 
+The first `sync` of every open does this whether or not anything was appended
+(since 1.6.2; before that a sync with nothing appended returned at once, and
+the names waited for the sync that carried the first record). So `open`
+followed by `sync` pays for the names up front, and the sync that carries the
+first record has only the record to flush. A new log, still empty, is made
+durable the same way. The same holds after a `truncate_before` that removed
+segment files: the next `sync` flushes the removals. After that, a `sync` with
+nothing new returns without reaching the store, as it always has.
+
 **Examples**
 
 Append a batch, then a single sync:
