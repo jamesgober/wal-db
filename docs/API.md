@@ -37,6 +37,7 @@
   - [`Wal::append_typed`](#walappend_typed)
   - [`Wal::iter`](#waliter)
   - [`Wal::iter_from`](#waliter_from)
+  - [`Wal::last`](#wallast)
   - [`Wal::truncate_after`](#waltruncate_after)
   - [`Wal::truncate_before`](#waltruncate_before)
   - [`Wal::len` / `Wal::is_empty`](#wallen--walis_empty)
@@ -75,7 +76,7 @@ The API is layered:
 
 | Tier | Surface | For |
 |------|---------|-----|
-| 1 | `Wal::open` / `append` / `sync` / `iter` (+ `append_and_sync`, `append_typed`, `iter_from`, `truncate_after`) | the common case — four calls, no generics to name |
+| 1 | `Wal::open` / `append` / `sync` / `iter` (+ `append_and_sync`, `append_typed`, `iter_from`, `last`, `truncate_after`) | the common case — four calls, no generics to name |
 | 2 | `WalConfig`, `RecoveryPolicy`, `OpenPolicy`, `Wal::open_with`, `Wal::open_segmented` | tuning record limits, recovery and open policy, segment rotation |
 | 3 | `WalStore`, `FileStore`, `MemStore`, `SegmentedStore`, `Wal::with_store` | custom and segmented storage backends |
 
@@ -92,10 +93,10 @@ iterator-based and stops at the first torn or corrupt record.
 
 ```toml
 [dependencies]
-wal-db = "1.4"
+wal-db = "1.7"
 
 # Typed records via pack-io:
-wal-db = { version = "1.4", features = ["pack-io"] }
+wal-db = { version = "1.7", features = ["pack-io"] }
 ```
 
 The default feature set is empty; the crate is standard-library only.
@@ -539,6 +540,61 @@ let from_second: Vec<Vec<u8>> = wal
     .map(|entry| entry.map(|r| r.into_data()))
     .collect::<Result<_, _>>()?;
 assert_eq!(from_second, vec![b"two".to_vec(), b"three".to_vec()]);
+# Ok(())
+# }
+```
+
+### `Wal::last`
+
+```rust
+pub fn last(&self) -> Result<Option<Record>>   // since 1.7
+```
+
+The last record in the log, or `None` when the log holds no record. It is the
+record a full [`iter`](#waliter) would yield last, without the walk.
+
+Opening a log already reads and checks every record, so the log knows where
+its last one starts, and it keeps knowing as records are appended and cut.
+`last` reads that one record back and checks it like any other read. Its cost
+does not grow with the log: about two microseconds on a segmented log of a
+million records, where walking to the end took about three seconds.
+
+"Last" means what it means for `iter`: the last record that is fully written,
+with every record before it.
+
+- After an open that cut a torn tail, it is the last record that survived.
+- After [`truncate_after`](#waltruncate_after), it is the record that was kept
+  last.
+- After a [`truncate_before`](#waltruncate_before) that dropped every record,
+  it is `None`, and so it stays after the next open until a record is appended.
+- With other threads appending, it is the last record at some moment during
+  the call. A record written ahead of an earlier one that is still in flight
+  is not the last yet, for `last` as for `iter`.
+
+It works the same on a single file, a segmented log and a custom
+[`WalStore`](#walstore), which needs nothing new for it. Nothing is stored on
+disk for it.
+
+Only that one record is read. Damage that reaches another record of an open
+log is found by reading that record, not by this call.
+
+**Returns** `Ok(Some(record))`, `Ok(None)` for a log with no record,
+[`WalError::Io`](#walerror) if the read fails, or
+[`WalError::Corruption`](#walerror) if the record no longer reads back intact.
+
+```rust
+use wal_db::{MemStore, Wal};
+
+# fn main() -> Result<(), wal_db::WalError> {
+let wal = Wal::with_store(MemStore::new())?;
+assert!(wal.last()?.is_none());
+
+wal.append(b"one")?;
+let two = wal.append(b"two")?;
+
+let last = wal.last()?.expect("the log has records");
+assert_eq!(last.lsn(), two);
+assert_eq!(last.data(), b"two");
 # Ok(())
 # }
 ```

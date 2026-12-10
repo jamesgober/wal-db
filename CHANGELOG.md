@@ -18,6 +18,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.7.0] - 2026-12-10
+
+One new method. Nothing on disk changes and nothing else moved.
+
+### Added
+
+- **`Wal::last`** returns the last record in the log, or `None` for a log
+  with no record. It is the record a full `iter` would yield last, without
+  the walk. Opening a log already reads and checks every record, so the log
+  knows where its last one starts and keeps knowing as records are appended
+  and cut; `last` reads that one record back and checks it. The cost does
+  not grow with the log: about two microseconds on a segmented log of a
+  million records, where walking to the end took about three seconds.
+  It holds after a torn tail was cut at open, after `truncate_after`, and
+  after a `truncate_before` that dropped every record (`None`). It works on
+  a single file, a segmented log and a custom `WalStore`, which needs
+  nothing new for it. Appending costs what it did.
+
+What it does not change: opening a log still reads all of it from the head.
+`last` saves the second walk, not the first.
+
+---
+
 ## [1.6.2] - 2026-12-10
 
 A sync before the first record now does the work the open left for it.
@@ -915,7 +938,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.2...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.7.0...HEAD
+[1.7.0]: https://github.com/jamesgober/wal-db/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/jamesgober/wal-db/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/jamesgober/wal-db/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jamesgober/wal-db/compare/v1.5.0...v1.6.0
