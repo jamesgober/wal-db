@@ -287,8 +287,11 @@ whose sync failed may or may not be in the log it finds; none of them was
 acknowledged.
 
 `sync` also flushes the log's directory after a segment file is created or removed,
-and once per open, so a new file's name is as durable as its contents. That step is
-a no-op on Windows, where NTFS journals metadata.
+and once per open, so a new file's name is as durable as its contents. For a
+segmented log the first sync of every open flushes the directory that holds the
+log directory too, which is where the log directory's own name lives (since
+1.6.1 at every open; before that only on the handle whose open had made the
+directory). Those steps are no-ops on Windows, where NTFS journals metadata.
 
 **Examples**
 
@@ -1010,8 +1013,17 @@ instead of a single file — see [`SegmentedStore`](#segmentedstore). The log is
 still one continuous byte stream, so everything else behaves identically;
 `open_segmented_with` additionally applies a [`WalConfig`](#walconfig).
 
+`dir` is created along with any directory missing above it. On Unix a new
+directory is durable once the directory holding it has been flushed, so (since
+1.6.1) the open flushes the name of every directory it makes above `dir`,
+outermost first, and the first `sync` of every open flushes the name of `dir`
+itself. One case is left to the caller: a process that stops between making a
+directory above `dir` and flushing its name leaves it unflushed, and a later
+open, which finds the directory in place, cannot tell. Where the whole path has
+to survive that, create it and flush it before the first open.
+
 **Returns** a `Wal<SegmentedStore>`, or [`WalError::Io`](#walerror) if
-`segment_size` is zero or the directory cannot be opened or scanned.
+`segment_size` is zero or the directory cannot be created, scanned or flushed.
 
 ```rust
 use wal_db::Wal;

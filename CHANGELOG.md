@@ -18,6 +18,43 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.6.1] - 2026-12-09
+
+One durability fix, for the directories a segmented log's open makes. Nothing
+on disk changes and no API moved. Single-file logs are not affected.
+
+### Fixed
+
+- **The name of a segmented log's directory could be left unflushed.** On
+  Unix a new directory is durable once the directory that holds it has been
+  flushed. `sync` did that for the log directory only on the handle whose open
+  had made it. If that open failed after making the directory, or the process
+  stopped before its first sync, the next open found the directory in place
+  and never flushed its name. Records were then appended, synced and
+  acknowledged in a directory that a power loss could still take away whole.
+  The first sync of every open now flushes the directory that holds the log
+  directory, as the single-file log has always done for its file.
+- **Directories made above the log directory were never flushed.**
+  `open_segmented("data/log")` makes `data` too when it is missing, and
+  nothing flushed the name of `data`, with no failure involved. An open now
+  flushes the name of every directory it makes on the way, outermost first,
+  before it does anything else that can fail.
+
+Affected: segmented logs on Linux and macOS, every earlier version. On a
+file-system model that keeps a name only once its directory has been flushed,
+which is all POSIX promises, both lose the log: one record acknowledged, none
+comes back. On Linux the system calls show 1.6.0 never asking for those
+flushes. I have not lost a log this way on a real disk and did not cut power
+to try: ext4 and XFS are known to put a new directory's entry on disk along
+with the flush of a file inside it, which hides the gap there.
+
+One case is left to the caller. A process that stops between making a
+directory above the log directory and flushing its name leaves it unflushed,
+and a later open cannot tell. Where the whole path has to survive that, create
+it and flush it before the first open.
+
+---
+
 ## [1.6.0] - 2026-12-09
 
 One durability fix, for a log that is opened again after a sync failed. The
@@ -839,7 +876,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.1...HEAD
+[1.6.1]: https://github.com/jamesgober/wal-db/compare/v1.6.0...v1.6.1
 [1.6.0]: https://github.com/jamesgober/wal-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/wal-db/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/jamesgober/wal-db/compare/v1.4.1...v1.4.2

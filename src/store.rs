@@ -448,6 +448,8 @@ pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
 /// flush that follows empties the drive's write cache behind it.
 #[cfg(unix)]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    dir_flushes::note(dir);
     let file = match File::open(dir) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => return Ok(()),
@@ -473,7 +475,33 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// of a file (see `SegmentedStore::truncate`).
 #[cfg(not(unix))]
 pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    dir_flushes::note(_dir);
     Ok(())
+}
+
+/// The directories this thread asked to have flushed, in order, so a test can
+/// say which names a step made durable. Noted on every platform, Windows
+/// included, where the flush itself does nothing.
+#[cfg(test)]
+pub(crate) mod dir_flushes {
+    use std::{
+        cell::RefCell,
+        path::{Path, PathBuf},
+    };
+
+    thread_local! {
+        static FLUSHED: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub(super) fn note(dir: &Path) {
+        FLUSHED.with(|flushed| flushed.borrow_mut().push(dir.to_path_buf()));
+    }
+
+    /// The directories noted on this thread since the last call.
+    pub(crate) fn take() -> Vec<PathBuf> {
+        FLUSHED.with(|flushed| std::mem::take(&mut *flushed.borrow_mut()))
+    }
 }
 
 /// Flush `dir` if `dirty` is set, clearing it. It stays set if the flush fails.
