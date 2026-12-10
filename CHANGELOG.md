@@ -18,6 +18,68 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.6.0] - 2026-12-09
+
+One durability fix, for a log that is opened again after a sync failed. The
+record format is unchanged. A segmented log gets one small new file,
+`synced`, which older versions ignore.
+
+### Fixed
+
+- **After a failed sync, opening the log again could acknowledge records that
+  were not on the disk.** A failed `sync` stops the handle, and the docs said
+  to open the log again "so recovery decides what survived". On Linux the
+  open could not tell: after a failed flush the kernel keeps the pages it
+  could not write, marks them clean, and goes on serving them. The open read
+  those records back as good ones, its own flush had nothing to write and
+  succeeded, and from there `sync` returned `Ok` for records that were only
+  in memory and `append_and_sync` acknowledged new records written behind
+  them. A power loss, or the kernel dropping those pages, then lost
+  acknowledged records: with two records synced, the third record's sync
+  failing, a reopen, and a fourth record acknowledged, two came back.
+  An open now writes again every record it cannot vouch for, exactly as it
+  read it, and flushes, before it treats anything as durable. Either the
+  records reach the disk, or the flush fails and the open fails with
+  `WalError::Io`. Affected: every earlier version, single-file and segmented
+  logs, when a sync fails and the log is opened again before the machine
+  restarts, by the same process or by the next one. A restart of the machine
+  in between clears the cache and the open reads the disk. I reproduced it
+  with a store that behaves like that cache, not on a failing device.
+- **A single-file log opened after a process stopped without syncing treated
+  the records it found as durable without flushing them.** `sync` on the new
+  handle returned `Ok` at once, with the records still only in the cache.
+  Segmented logs have flushed at open since 1.4; the single file did not. The
+  write and flush at open covers it.
+
+### Added
+
+- **`WalStore::synced_to`** and **`WalStore::mark_synced`**, both with
+  defaults. `synced_to` is the offset below which a store knows its bytes
+  are on stable storage; a log opening over the store writes again, and
+  flushes, everything at or past it. `mark_synced` is how the log tells the
+  store how far it is synced: after the flush at open, and each time another
+  8 MiB is durable. With the defaults a custom store behaves as before:
+  nothing is written again. A store over buffered files should implement
+  `synced_to` (returning `0` if it keeps no mark) to get the same protection.
+- A `synced` file in a segmented log's directory: 12 bytes, the offset below
+  which the log is known to be on the disk. The open writes again only what
+  lies past it. It is lowered, and flushed, before the log is cut below it.
+
+### Changed
+
+- Opening a log writes to it. A single-file log has nowhere to keep a mark,
+  so the whole file is written again and flushed at every open. Measured on
+  Windows (NVMe): a 512 MiB log opened in about 1.3 s, up from about 0.7 s,
+  and a 64 MiB one in about 0.17 s, up from about 0.1 s. A segmented log
+  writes again only what lies past its mark, and opened in the same time as
+  before; its first open by this version finds no mark and writes the whole
+  log once. For a log that grows large, use a segmented one.
+- The docs for `sync` no longer say that recovery decides what survived a
+  failed sync. They say what to do: stop appending, drop the handle, and
+  open the log again.
+
+---
+
 ## [1.5.0] - 2026-12-07
 
 Secure delete: bytes the log drops can be overwritten before they are freed.
@@ -777,7 +839,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.5.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.6.0...HEAD
+[1.6.0]: https://github.com/jamesgober/wal-db/compare/v1.5.0...v1.6.0
 [1.5.0]: https://github.com/jamesgober/wal-db/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/jamesgober/wal-db/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/jamesgober/wal-db/compare/v1.4.0...v1.4.1

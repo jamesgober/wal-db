@@ -103,3 +103,24 @@ fn test_a_reopen_flushes_what_a_stopped_process_left() {
         }
     }
 }
+
+/// The same for a single-file log: what a stopped process left unsynced is
+/// on the disk once the next open's `sync` has returned.
+#[test]
+fn test_a_single_file_reopen_flushes_what_a_stopped_process_left() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path().join("log.wal");
+    {
+        let wal = Wal::open(&path).unwrap();
+        for _ in 0..200 {
+            let _ = wal.append(&[5u8; 500]).unwrap(); // about 100 KiB
+        }
+        // Dropped without a sync: the bytes survive only in the page cache.
+    }
+    let wal = Wal::open(&path).unwrap();
+    assert_eq!(wal.iter().unwrap().count(), 200);
+    wal.sync().unwrap();
+    if let Some(pages) = unflushed(&path) {
+        assert_eq!(pages, 0, "the log still has unflushed pages");
+    }
+}

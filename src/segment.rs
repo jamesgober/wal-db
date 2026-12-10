@@ -47,6 +47,10 @@ const HEAD_FILE: &str = "head";
 const HEAD_TMP_FILE: &str = "head.tmp";
 /// Size of the head marker: an 8-byte offset plus a 4-byte CRC32C of it.
 const HEAD_FILE_LEN: usize = 12;
+/// Name of the file that records how far the log is known to be on stable
+/// storage (since 1.6): the same 12 bytes as the head marker. It is a lower
+/// bound, written in place and flushed. Readers before 1.6 ignore it.
+const SYNCED_FILE: &str = "synced";
 /// Name of the file that records the segment size the log was written with
 /// (since 1.4). Readers before 1.4 ignore it.
 const META_FILE: &str = "meta";
@@ -74,6 +78,12 @@ const WIPED_START: [u8; 8] = *b"\xffWIPED\xff\xff";
 /// The segment size is recorded in a `meta` file next to the segments; opening
 /// with another size is refused rather than reading the bytes at the wrong
 /// offsets.
+///
+/// A `synced` file next to them records how far the log is known to be on
+/// stable storage. A log opened over the store writes again, and flushes,
+/// only what lies past that mark (see [`WalStore::synced_to`]); the log moves
+/// the mark up as syncs complete, and the store lowers it before it cuts the
+/// log below it.
 ///
 /// # Examples
 ///
@@ -114,6 +124,9 @@ pub struct SegmentedStore {
     /// Starts at the lowest segment at open, so bytes left by a run without
     /// secure delete (or one that stopped part-way) are wiped too.
     wipe_from: AtomicU64,
+    /// The offset below which every byte is known to be on stable storage:
+    /// what the `synced` file holds, or 0 without one.
+    synced: AtomicU64,
 }
 
 /// One open segment file and whether it holds bytes written since its last
@@ -227,6 +240,9 @@ impl SegmentedStore {
         // A log never ends before its head. With the files ending short of
         // it the log is empty, and the next record is written at the head.
         let total_len = files_end.max(head);
+        // How far the log is known to be on the disk. Without a mark, or
+        // with a damaged one, nothing is.
+        let synced = read_marker(&dir, SYNCED_FILE, "reading the synced mark")?.unwrap_or(0);
 
         // Flush every segment before recovery reads it, and keep the handles.
         let mut segments = HashMap::with_capacity(found.len());
@@ -250,6 +266,7 @@ impl SegmentedStore {
             parent_dirty: AtomicBool::new(created),
             secure_delete: false,
             wipe_from: AtomicU64::new(lowest.saturating_mul(segment_size)),
+            synced: AtomicU64::new(synced),
         })
     }
 
@@ -414,16 +431,52 @@ impl SegmentedStore {
 
     /// Durably record `head` so a later open resumes from the same boundary.
     ///
-    /// The marker is checksummed (`[head: u64][crc32c(head): u32]`) so a torn
-    /// write of the marker itself is detected on read rather than trusted — a
-    /// corrupt marker must never make recovery skip live records.
+    /// The marker is checksummed (see [`marker`]): a corrupt marker must
+    /// never make recovery skip live records.
     fn write_head_file(&self, head: u64) -> Result<()> {
-        let mut buf = [0u8; HEAD_FILE_LEN];
-        buf[..8].copy_from_slice(&head.to_le_bytes());
-        let crc = crate::crc::crc32c(&buf[..8]);
-        buf[8..].copy_from_slice(&crc.to_le_bytes());
-        write_small_file(&self.dir, HEAD_TMP_FILE, HEAD_FILE, &buf, "the head marker")
+        write_small_file(
+            &self.dir,
+            HEAD_TMP_FILE,
+            HEAD_FILE,
+            &marker(head),
+            "the head marker",
+        )
     }
+
+    /// Record, durably, that every byte below `offset` is on stable storage.
+    ///
+    /// Written in place and flushed, not through a rename: a mark that is
+    /// lowered has to be on the disk before the cut it makes room for, and a
+    /// rename is not durable on every platform when it returns. A write torn
+    /// by a power loss fails the checksum and reads as no mark at all, which
+    /// only makes the next open write the whole log again.
+    fn write_synced_file(&self, offset: u64) -> Result<()> {
+        let what = "writing the synced mark";
+        let path = self.dir.join(SYNCED_FILE);
+        let created = fs::metadata(&path).is_err();
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| WalError::io(what, e))?;
+        pwrite_all(&file, 0, &marker(offset)).map_err(|e| WalError::io(what, e))?;
+        durable_sync(&file).map_err(|e| WalError::io(what, e))?;
+        if created {
+            self.dir_dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+/// A marker file's bytes: `[offset: u64][crc32c(offset): u32]`, checksummed
+/// so that a torn write of the marker is detected rather than trusted.
+fn marker(offset: u64) -> [u8; HEAD_FILE_LEN] {
+    let mut buf = [0u8; HEAD_FILE_LEN];
+    buf[..8].copy_from_slice(&offset.to_le_bytes());
+    let crc = crate::crc::crc32c(&buf[..8]);
+    buf[8..].copy_from_slice(&crc.to_le_bytes());
+    buf
 }
 
 /// Write `bytes` to `dir/name` atomically and durably: through `tmp`,
@@ -515,21 +568,27 @@ fn read_meta_file(dir: &Path) -> Result<Option<u64>> {
 /// there; once a prefix has been dropped it refuses to open instead, since
 /// recovery from 0 would find nothing and cut the log.
 fn read_head_file(dir: &Path) -> Result<Option<u64>> {
-    match fs::read(dir.join(HEAD_FILE)) {
+    read_marker(dir, HEAD_FILE, "reading the head marker")
+}
+
+/// The offset in the marker file `dir/name`, or `None` when the file is
+/// absent, too short, or fails its checksum.
+fn read_marker(dir: &Path, name: &str, what: &'static str) -> Result<Option<u64>> {
+    match fs::read(dir.join(name)) {
         Ok(bytes) if bytes.len() >= HEAD_FILE_LEN => {
-            let head = u64::from_le_bytes([
+            let offset = u64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ]);
             let stored = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
             if crate::crc::crc32c(&bytes[..8]) == stored {
-                Ok(Some(head))
+                Ok(Some(offset))
             } else {
                 Ok(None)
             }
         }
         Ok(_) => Ok(None),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(WalError::io("reading the head marker", error)),
+        Err(error) => Err(WalError::io(what, error)),
     }
 }
 
@@ -582,6 +641,15 @@ impl WalStore for SegmentedStore {
     }
 
     fn truncate(&self, len: u64) -> Result<()> {
+        // The mark comes down first, and is on the disk before anything is
+        // cut: whatever is written past the cut afterwards is not durable
+        // until a sync says so, and the mark must not say it is.
+        if len < self.synced.load(Ordering::Acquire) {
+            self.mark_synced(len)?;
+            #[cfg(test)]
+            steps::note(steps::Step::MarkLowered(len));
+        }
+
         let last_index = len / self.segment_size;
         let last_local = len % self.segment_size;
 
@@ -746,6 +814,18 @@ impl WalStore for SegmentedStore {
         self.head.store(new_head, Ordering::Release);
         Ok(new_head)
     }
+
+    fn synced_to(&self) -> Result<u64> {
+        Ok(self.synced.load(Ordering::Acquire))
+    }
+
+    fn mark_synced(&self, offset: u64) -> Result<()> {
+        if self.synced.load(Ordering::Acquire) != offset {
+            self.write_synced_file(offset)?;
+            self.synced.store(offset, Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 /// True when segment 0 in `dir` starts with the mark secure delete leaves.
@@ -794,6 +874,8 @@ mod steps {
         CutFlushed(u64, u64),
         /// Bytes of a segment (from, to) were zeroed and flushed.
         Wiped(u64, u64, u64),
+        /// The synced mark was lowered to an offset and flushed.
+        MarkLowered(u64),
     }
 
     thread_local! {
@@ -927,7 +1009,7 @@ mod tests {
         assert_eq!(taken.remove(0), Step::Wiped(2, 0, 8));
         taken.sort_unstable_by_key(|step| match *step {
             Step::Wiped(index, ..) | Step::Removed(index) | Step::CutFlushed(index, _) => index,
-            Step::DirectoryFlushed => u64::MAX,
+            Step::DirectoryFlushed | Step::MarkLowered(_) => u64::MAX,
         });
         assert_eq!(taken, [Step::Wiped(0, 0, 16), Step::Wiped(1, 0, 16)]);
 
@@ -1298,5 +1380,93 @@ mod tests {
         let mut buf = [0u8; 16];
         assert_eq!(store.read_at(0, &mut buf).unwrap(), 3);
         assert_eq!(store.read_at(100, &mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_the_synced_mark_is_kept_across_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 0, "no mark yet");
+        assert!(!dir.path().join(SYNCED_FILE).exists());
+
+        store.write_at(0, &[1; 40]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced(40).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 40);
+        drop(store);
+        assert_eq!(
+            fs::metadata(dir.path().join(SYNCED_FILE)).unwrap().len(),
+            HEAD_FILE_LEN as u64
+        );
+
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 40);
+        assert_eq!(store.len().unwrap(), 40, "the mark is not a segment");
+    }
+
+    #[test]
+    fn test_a_damaged_synced_mark_reads_as_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[1; 40]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced(40).unwrap();
+        drop(store);
+
+        // One byte of the offset flipped: the checksum no longer matches.
+        let path = dir.path().join(SYNCED_FILE);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 0xFF;
+        fs::write(&path, &bytes).unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 0);
+        drop(store);
+
+        // Cut short, as a torn write would leave it.
+        fs::write(&path, &bytes[..5]).unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 0);
+    }
+
+    /// The mark is lowered, and flushed, before anything is cut: what is
+    /// written past the cut afterwards must not be covered by it.
+    #[test]
+    fn test_a_cut_below_the_mark_lowers_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[1; 64]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced(64).unwrap();
+        let _ = steps::take();
+
+        store.truncate(20).unwrap();
+        assert_eq!(
+            steps::take(),
+            [
+                Step::MarkLowered(20),
+                Step::Removed(3),
+                Step::Removed(2),
+                Step::DirectoryFlushed,
+                Step::CutFlushed(1, 4),
+            ]
+        );
+        assert_eq!(store.synced_to().unwrap(), 20);
+        drop(store);
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.synced_to().unwrap(), 20);
+    }
+
+    #[test]
+    fn test_a_cut_at_or_above_the_mark_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[1; 64]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced(20).unwrap();
+        let _ = steps::take();
+
+        store.truncate(40).unwrap();
+        assert!(!steps::take().contains(&Step::MarkLowered(40)));
+        assert_eq!(store.synced_to().unwrap(), 20);
     }
 }

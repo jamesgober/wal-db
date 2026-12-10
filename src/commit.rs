@@ -27,11 +27,19 @@ use crate::{
     sync::{Condvar, Mutex, MutexGuard},
 };
 
+/// How much more of the log has to be durable before the store is told
+/// again how far it is synced. The next open writes again whatever lies past
+/// the last mark, so this bounds that work; the price is one small write and
+/// flush each time the mark moves.
+pub(crate) const MARK_EVERY: u64 = 8 * 1024 * 1024;
+
 /// Coordinates the durable watermark and group commit for one log.
 #[derive(Debug)]
 pub(crate) struct Commit {
     state: Mutex<State>,
     cond: Condvar,
+    /// See [`MARK_EVERY`]; smaller in tests.
+    mark_every: u64,
 }
 
 #[derive(Debug)]
@@ -58,6 +66,9 @@ struct State {
     /// (see [`Commit::fail`]), for the same reason: the store no longer holds
     /// what this handle believes it does.
     flush_failed: bool,
+    /// The offset last given to [`WalStore::mark_synced`]: never above
+    /// `durable`.
+    marked: u64,
 }
 
 impl Commit {
@@ -73,8 +84,20 @@ impl Commit {
                 waiters: 0,
                 poison: None,
                 flush_failed: false,
+                marked: recovered,
             }),
             cond: Condvar::new(),
+            mark_every: MARK_EVERY,
+        }
+    }
+
+    /// The same, telling the store how far it is synced every `mark_every`
+    /// bytes.
+    #[cfg(all(test, not(loom)))]
+    fn with_mark_every(recovered: u64, mark_every: u64) -> Self {
+        Commit {
+            mark_every,
+            ..Commit::new(recovered)
         }
     }
 
@@ -127,6 +150,8 @@ impl Commit {
         };
         state.pending.clear();
         state.poison = None;
+        // The store lowers its own mark before it cuts below it.
+        state.marked = state.marked.min(offset);
         self.cond.notify_all();
     }
 
@@ -188,9 +213,16 @@ impl Commit {
                 // not just up to `target`, so one syscall serves later callers too.
                 state.syncing = true;
                 let flush_to = state.committed;
+                let mark = flush_to.saturating_sub(state.marked) >= self.mark_every;
                 drop(state);
 
                 let result = store.sync();
+                if mark && result.is_ok() {
+                    // Still the only thread flushing. If the mark cannot be
+                    // written it stays where it was, which is safe: the next
+                    // open writes more of the log again.
+                    let _ = store.mark_synced(flush_to);
+                }
 
                 state = self.lock();
                 state.syncing = false;
@@ -198,6 +230,9 @@ impl Commit {
                     Ok(()) => {
                         if state.durable < flush_to {
                             state.durable = flush_to;
+                        }
+                        if mark {
+                            state.marked = flush_to;
                         }
                         self.cond.notify_all();
                         // Loop: `durable >= target` now holds, so we return.
@@ -379,5 +414,104 @@ mod tests {
             commit.sync_to(&store, 5),
             Err(WalError::Io { .. })
         ));
+    }
+
+    /// A store that records what it is told about how far it is synced.
+    #[derive(Default)]
+    struct Marks {
+        inner: MemStore,
+        marks: std::sync::Mutex<Vec<u64>>,
+        fail_sync: std::sync::atomic::AtomicBool,
+    }
+
+    impl Marks {
+        fn marks(&self) -> Vec<u64> {
+            self.marks.lock().unwrap().clone()
+        }
+    }
+
+    impl WalStore for Marks {
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+            self.inner.write_at(offset, bytes)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn truncate(&self, len: u64) -> Result<()> {
+            self.inner.truncate(len)
+        }
+        fn sync(&self) -> Result<()> {
+            if self.fail_sync.load(Ordering::SeqCst) {
+                Err(WalError::io("flush", std::io::Error::other("injected")))
+            } else {
+                Ok(())
+            }
+        }
+        fn len(&self) -> Result<u64> {
+            self.inner.len()
+        }
+        fn mark_synced(&self, offset: u64) -> Result<()> {
+            self.marks.lock().unwrap().push(offset);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_the_store_is_told_how_far_it_is_synced_every_so_often() {
+        let store = Marks::default();
+        let commit = Commit::with_mark_every(0, 100);
+
+        commit.mark_written(0, 60);
+        commit.sync_to(&store, 60).unwrap();
+        assert!(store.marks().is_empty(), "60 bytes is not yet 100");
+
+        commit.mark_written(60, 120);
+        commit.sync_to(&store, 120).unwrap();
+        assert_eq!(store.marks(), [120]);
+
+        commit.mark_written(120, 200);
+        commit.sync_to(&store, 200).unwrap();
+        assert_eq!(store.marks(), [120], "80 more bytes is not yet 100");
+
+        commit.mark_written(200, 230);
+        commit.sync_to(&store, 230).unwrap();
+        assert_eq!(store.marks(), [120, 230]);
+    }
+
+    #[test]
+    fn test_a_log_opened_with_records_counts_from_where_it_was_recovered() {
+        let store = Marks::default();
+        let commit = Commit::with_mark_every(500, 100);
+        commit.mark_written(500, 560);
+        commit.sync_to(&store, 560).unwrap();
+        assert!(store.marks().is_empty());
+    }
+
+    #[test]
+    fn test_a_failed_flush_marks_nothing() {
+        let store = Marks::default();
+        let commit = Commit::with_mark_every(0, 100);
+        commit.mark_written(0, 150);
+        store.fail_sync.store(true, Ordering::SeqCst);
+        assert!(commit.sync_to(&store, 150).is_err());
+        assert!(store.marks().is_empty());
+    }
+
+    #[test]
+    fn test_after_a_truncation_the_count_starts_at_the_cut() {
+        let store = Marks::default();
+        let commit = Commit::with_mark_every(0, 100);
+        commit.mark_written(0, 120);
+        commit.sync_to(&store, 120).unwrap();
+        assert_eq!(store.marks(), [120]);
+
+        commit.reset(50);
+        commit.mark_written(50, 140);
+        commit.sync_to(&store, 140).unwrap();
+        assert_eq!(store.marks(), [120], "90 bytes past the cut is not yet 100");
+
+        commit.mark_written(140, 150);
+        commit.sync_to(&store, 150).unwrap();
+        assert_eq!(store.marks(), [120, 150]);
     }
 }

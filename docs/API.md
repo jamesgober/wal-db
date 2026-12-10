@@ -140,6 +140,17 @@ intact records after it. To refuse that instead, open with
 [`Wal::truncated_on_open`](#waltruncated_on_open) reports how many bytes were
 cut.
 
+Since 1.6 the open also makes what it found durable before it returns. A record
+can be readable and not on the disk: a process stopped before it synced, or a
+flush failed and the operating system kept the pages it could not write in its
+cache, marked clean (Linux does), so that the next flush has nothing to write.
+The open writes those records again, unchanged, and flushes them. A single file
+keeps no note of how far it was synced, so the whole log is written again at
+every open: one more sequential write of the file. A segmented log
+([`Wal::open_segmented`](#walopen_segmented)) keeps a mark and writes again only
+what lies past it, so use one for a log that grows large. If the flush fails,
+the open fails with `WalError::Io`.
+
 **Parameters**
 
 - `path` — the log file. Anything that is `AsRef<Path>`: a `&str`, `String`,
@@ -265,7 +276,15 @@ gap that cannot be made durable. A failed sync means the records are **not**
 durable, and the failure is permanent for this handle: the operating system may
 have dropped the pages it could not write, so a retry could succeed without them.
 Every later sync covering anything not yet durable returns `WalError::Io`. Stop
-appending and reopen the log, so recovery decides what survived.
+appending and drop the handle.
+
+Opening the log again is safe, in the same process or the next one (since 1.6).
+The records from the failed sync may still be readable without being on the
+disk, so the open does not take what it reads on trust: it writes again every
+record it cannot vouch for, flushes, and only then treats the log as durable. If
+the device is still failing, that flush fails and so does the open. The records
+whose sync failed may or may not be in the log it finds; none of them was
+acknowledged.
 
 `sync` also flushes the log's directory after a segment file is created or removed,
 and once per open, so a new file's name is as durable as its contents. That step is
@@ -1027,6 +1046,8 @@ pub trait WalStore: Send + Sync {
     fn is_empty(&self) -> Result<bool> { /* defaults to len() == 0 */ }
     fn head(&self) -> Result<u64> { /* defaults to 0 */ }
     fn truncate_before(&self, offset: u64) -> Result<u64> { /* defaults to a no-op */ }
+    fn synced_to(&self) -> Result<u64> { /* defaults to len() */ }     // since 1.6
+    fn mark_synced(&self, offset: u64) -> Result<()> { /* defaults to a no-op */ } // since 1.6
 }
 ```
 
@@ -1034,6 +1055,24 @@ The two `head` / `truncate_before` methods have defaults, so existing backends
 need not change: `head` reports the lowest offset still present (0 unless a
 prefix was dropped), and `truncate_before` reclaims storage below an offset if the
 backend can — a single file cannot, a segmented store deletes leading segments.
+
+`synced_to` and `mark_synced` (since 1.6) have defaults too. `synced_to` is the
+offset below which the store knows its bytes are on stable storage. When a log
+opens it writes again every record at or past that offset, and flushes, before
+it treats what it read as durable: a store over buffered files can read back
+bytes that are in a cache and not on the disk, after a process that stopped
+before it synced or after a flush that failed. The default is `len()`, which
+means "everything I hold is durable" and writes nothing again; that is how every
+store behaved before 1.6, and it is right for a store with no cache in front of
+its medium. A store over buffered files should return its mark, or `0` if it
+keeps none (`FileStore` returns `0`; `SegmentedStore` keeps a mark), and must
+then accept a `write_at` over bytes it already holds.
+
+`mark_synced` is how the log tells the store that everything below an offset is
+now durable: once after the flush at open, and then each time another 8 MiB has
+been synced. A store that keeps the mark must keep it true. It may fall behind,
+which only costs the next open more writes, but it must never say more than is
+on the disk, so it lowers the mark, durably, before `truncate` cuts below it.
 
 A byte-addressable, append-only store with an explicit durability barrier. The
 log frames records and hands out byte offsets; a `WalStore` just holds the bytes.
@@ -1108,6 +1147,10 @@ Windows), so a recovery read never disturbs the append position. `sync` issues
 the platform's true durability barrier. You rarely construct one directly —
 `Wal::open` does it for you — but it is available for advanced composition.
 
+A single file keeps no note of how far it was synced (`synced_to` is `0`), so a
+log opened over it writes the whole file again and flushes it before it treats
+any record as durable.
+
 ```rust
 use wal_db::{FileStore, Wal};
 
@@ -1175,6 +1218,10 @@ freely — the same scheme PostgreSQL's WAL uses. Bounded files keep recovery ti
 bounded and let old, fully superseded segments be archived or pruned. Segments
 are created lazily as the log grows, and `sync` flushes only the segments with
 unwritten changes.
+
+Since 1.6 a `synced` file in the directory records how far the log is known to
+be on stable storage. A log opened over the store writes again, and flushes,
+only what lies past that mark.
 
 Because the address space stays contiguous, a `Wal` over a `SegmentedStore`
 behaves identically to one over a single file. Use it through
