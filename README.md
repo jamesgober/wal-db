@@ -53,7 +53,7 @@
 - **Fuzz-hardened recovery** — arbitrary bytes never panic or over-allocate; a continuous `cargo-fuzz` harness proves it
 - **Recovery policies** — stop at the first damaged record, or skip past it for forensic partial recovery
 - **Strict open (optional)** — refuse to open, leaving the log untouched, when intact records follow a damaged one, instead of cutting them; a damaged final record is still cut
-- **LSN seeking & truncation** — replay from any LSN (`iter_from`); drop everything after one (`truncate_after`) or, on a segmented log, reclaim everything before one (`truncate_before`) for compaction
+- **LSN seeking & truncation** — replay from any LSN (`iter_from`); read the last record without a walk (`last`); drop everything after one (`truncate_after`) or, on a segmented log, reclaim everything before one (`truncate_before`) for compaction
 - **Iterator-based replay** — walk the log forward to rebuild state
 - **Typed records (optional)** — serialise any value via `pack-io` behind a feature; the byte-record API is unchanged when off
 - **Pluggable storage backend** — file-backed by default; injectable for in-memory testing and custom stores
@@ -83,7 +83,7 @@ When `sync` returns an error the records are not durable, and the handle stops a
 
 ```toml
 [dependencies]
-wal-db = "1.6"
+wal-db = "1.7"
 ```
 
 <br>
@@ -261,7 +261,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.6", features = ["pack-io-2"] }
+wal-db = { version = "1.7", features = ["pack-io-2"] }
 ```
 
 ```rust
@@ -314,7 +314,7 @@ for entry in wal.iter()? {
 
 ## Seeking and compaction
 
-An LSN is a byte offset, so replaying from a checkpoint is O(1) — `iter_from` starts at the LSN instead of scanning from the beginning. `truncate_after` drops everything *after* a record (rolling back a tail, the way a Raft log does on a conflict), and on a segmented log `truncate_before` reclaims everything *before* a record (prefix compaction once it has been applied and flushed elsewhere). Both preserve the LSNs of surviving records:
+An LSN is a byte offset, so replaying from a checkpoint is O(1) — `iter_from` starts at the LSN instead of scanning from the beginning. `truncate_after` drops everything *after* a record (rolling back a tail, the way a Raft log does on a conflict), and on a segmented log `truncate_before` reclaims everything *before* a record (prefix compaction once it has been applied and flushed elsewhere). Both preserve the LSNs of surviving records. `last` returns the last record without walking the log to reach it:
 
 ```rust
 use wal_db::Wal;
@@ -329,6 +329,9 @@ let _ = wal.append(b"not yet applied")?;
 
 // Replay only what came at or after the checkpoint.
 for entry in wal.iter_from(checkpoint)? { let _ = entry?; }
+
+// The last record, read directly.
+assert_eq!(wal.last()?.map(|r| r.into_data()), Some(b"not yet applied".to_vec()));
 
 // Or compact: keep up to the checkpoint, drop the rest (made durable).
 wal.truncate_after(checkpoint)?;

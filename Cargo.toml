@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "wal-db"
-version = "1.6.2"
+version = "1.7.0"
 
 rust-version = "1.85"
 edition = "2024"

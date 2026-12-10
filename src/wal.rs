@@ -268,7 +268,7 @@ impl<S: WalStore> Wal<S> {
             max_record_size: config.max_record_size(),
             recovery_policy: config.recovery_policy(),
             head: AtomicU64::new(head),
-            commit: Commit::new(recovered.end),
+            commit: Commit::opened(recovered.end, recovered.last),
             truncated_on_open: recovered.cut,
         })
     }
@@ -679,8 +679,61 @@ impl<S: WalStore> Wal<S> {
         // goes through the commit layer, so a failed one is permanent for this
         // handle like any other.
         self.tail.0.store(new_end, Ordering::Release);
-        self.commit.reset(new_end);
+        self.commit.reset(new_end, Some(lsn.get()));
         self.commit.sync_now(&self.store)
+    }
+
+    /// The last record in the log, or `None` when the log holds no record.
+    ///
+    /// This is the record a full [`iter`](Wal::iter) would yield last, without
+    /// the walk. Opening a log already reads and checks every record, so the
+    /// log knows where its last one starts, and keeps knowing as records are
+    /// appended and cut. The call reads that one record back and checks it
+    /// like any other read. The cost does not grow with the log.
+    ///
+    /// "Last" means what it means for [`iter`](Wal::iter): the last record
+    /// that is fully written, with every record before it. After a torn tail
+    /// was cut at open it is the last record that survived; after
+    /// [`truncate_after`](Wal::truncate_after) it is the record that was kept
+    /// last; after a [`truncate_before`](Wal::truncate_before) that dropped
+    /// every record it is `None`. With other threads appending, it is the
+    /// last record at some moment during the call.
+    ///
+    /// Only that one record is read. `last` is not a check of the whole log;
+    /// a full [`iter`](Wal::iter) is. Damage that reaches another record of
+    /// an open log is found by reading that record, not by this call.
+    ///
+    /// # Errors
+    ///
+    /// - [`WalError::Io`] if the read fails.
+    /// - [`WalError::Corruption`] if the record no longer reads back intact.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use wal_db::{MemStore, Wal};
+    /// # fn main() -> Result<(), wal_db::WalError> {
+    /// let wal = Wal::with_store(MemStore::new())?;
+    /// assert!(wal.last()?.is_none());
+    ///
+    /// wal.append(b"one")?;
+    /// let two = wal.append(b"two")?;
+    ///
+    /// let last = wal.last()?.expect("the log has records");
+    /// assert_eq!(last.lsn(), two);
+    /// assert_eq!(last.data(), b"two");
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn last(&self) -> Result<Option<Record>> {
+        let Some(start) = self.commit.last() else {
+            return Ok(None);
+        };
+        // A dropped prefix is gone, and it can take the last record with it.
+        if start < self.head.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.record_at(start).map(|(record, _)| Some(record))
     }
 
     /// The end of the intact record at `start`.
@@ -689,6 +742,15 @@ impl<S: WalStore> Wal<S> {
     ///
     /// [`WalError::Corruption`] if no intact record starts at `start`.
     fn record_end(&self, start: u64) -> Result<u64> {
+        self.record_at(start).map(|(_, end)| end)
+    }
+
+    /// The intact record at `start`, and where it ends.
+    ///
+    /// # Errors
+    ///
+    /// [`WalError::Corruption`] if no intact record starts at `start`.
+    fn record_at(&self, start: u64) -> Result<(Record, u64)> {
         let mut header = [0u8; HEADER_LEN];
         if self.store.read_at(start, &mut header)? < HEADER_LEN {
             return Err(WalError::corruption(start, "no record at this LSN"));
@@ -713,7 +775,11 @@ impl<S: WalStore> Wal<S> {
         if !record::verify(&header, &payload, parsed.crc) {
             return Err(WalError::corruption(start, "no valid record at this LSN"));
         }
-        Ok(end)
+        let record = Record {
+            lsn: Lsn::new(start),
+            data: payload,
+        };
+        Ok((record, end))
     }
 
     /// Drop the records before the one at `lsn`, keeping the log from there on,
@@ -877,6 +943,8 @@ impl Drop for Reserved<'_> {
 struct Recovered {
     /// End offset of the last intact record: where the next append lands.
     end: u64,
+    /// Where that record starts, if the scan found one.
+    last: Option<u64>,
     /// Bytes cut from the store past `end`.
     cut: u64,
 }
@@ -892,6 +960,7 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
     let physical = store.len()?;
     // Scan from the head: a log whose prefix was dropped no longer starts at 0.
     let mut offset: u64 = head;
+    let mut last = None;
     let mut header = [0u8; HEADER_LEN];
     // One reused payload buffer for the whole scan: only the checksum needs the
     // bytes, so the buffer is refilled per record rather than reallocated.
@@ -934,10 +1003,12 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
             break;
         }
 
+        let start = offset;
         offset = match payload_start.checked_add(u64::from(parsed.len)) {
             Some(end) => end,
             None => break,
         };
+        last = Some(start);
     }
 
     if offset < physical {
@@ -997,6 +1068,7 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
     }
     Ok(Recovered {
         end: offset,
+        last,
         cut: physical.saturating_sub(offset),
     })
 }
