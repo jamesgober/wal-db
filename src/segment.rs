@@ -496,6 +496,8 @@ fn write_small_file(
         .open(&tmp)
         .map_err(|e| WalError::io(what, e))?;
     pwrite_all(&file, 0, bytes).map_err(|e| WalError::io(what, e))?;
+    #[cfg(test)]
+    steps::fail_if_asked().map_err(|e| WalError::io(what, e))?;
     durable_sync(&file).map_err(|e| WalError::io(what, e))?;
     // Windows refuses to rename a file that still has an open handle.
     drop(file);
@@ -890,6 +892,24 @@ mod steps {
     pub(super) fn take() -> Vec<Step> {
         STEPS.with(|steps| std::mem::take(&mut *steps.borrow_mut()))
     }
+
+    thread_local! {
+        static FAIL_NEXT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make the next flush of a small file (`meta`, `head`) on this thread
+    /// fail, once. A new log's open writes `meta` after it has made the
+    /// directory, so this is an open that fails with the directory in place.
+    pub(super) fn fail_the_next_small_file_flush() {
+        FAIL_NEXT_FLUSH.with(|fail| fail.set(true));
+    }
+
+    pub(super) fn fail_if_asked() -> std::io::Result<()> {
+        if FAIL_NEXT_FLUSH.with(|fail| fail.replace(false)) {
+            return Err(std::io::Error::other("the device failed"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -897,6 +917,7 @@ mod steps {
 mod tests {
     use super::steps::Step;
     use super::*;
+    use crate::store::dir_flushes;
 
     /// A cut on a segment boundary shrinks nothing that stays, so the segment
     /// that starts at the cut is what carries it: emptied and flushed, and
@@ -1242,19 +1263,108 @@ mod tests {
         assert!(!dir_dirty(&store));
     }
 
+    /// The log directory's own name lives in the directory above it. The
+    /// first sync of every open flushes that directory, once: the open that
+    /// made the log directory is not the only one that may have to.
     #[test]
-    fn test_only_a_created_directory_marks_its_parent() {
+    fn test_every_open_flushes_the_name_of_the_log_directory() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("log");
 
         let store = SegmentedStore::open(&path, 16).unwrap();
-        assert!(store.parent_dirty.load(Ordering::Acquire));
+        drop(dir_flushes::take());
         store.sync().unwrap();
-        assert!(!store.parent_dirty.load(Ordering::Acquire));
+        assert_eq!(
+            dir_flushes::take(),
+            [path.clone(), root.path().to_path_buf()]
+        );
+        store.sync().unwrap();
+        assert!(dir_flushes::take().is_empty(), "once per open");
         drop(store);
 
         let store = SegmentedStore::open(&path, 16).unwrap();
-        assert!(!store.parent_dirty.load(Ordering::Acquire));
+        drop(dir_flushes::take());
+        store.sync().unwrap();
+        assert_eq!(dir_flushes::take(), [path, root.path().to_path_buf()]);
+    }
+
+    /// A process made the directory and stopped before its first sync. The
+    /// next one finds the directory in place and still has to flush its name.
+    #[test]
+    fn test_a_directory_left_by_a_stopped_process_gets_its_name_flushed() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        fs::create_dir(&path).unwrap();
+
+        let store = SegmentedStore::open(&path, 16).unwrap();
+        store.write_at(0, &[1; 8]).unwrap();
+        drop(dir_flushes::take());
+        store.sync().unwrap();
+        assert!(
+            dir_flushes::take().contains(&root.path().to_path_buf()),
+            "the sync that acknowledges the first record flushes the directory's name"
+        );
+    }
+
+    /// The open that makes the directory fails after it. The caller opens
+    /// again, and that open has the directory's name to flush.
+    #[test]
+    fn test_after_an_open_that_failed_the_next_one_flushes_the_directory_name() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+
+        steps::fail_the_next_small_file_flush();
+        assert!(SegmentedStore::open(&path, 16).is_err());
+        assert!(path.is_dir(), "the failed open left the directory");
+
+        let store = SegmentedStore::open(&path, 16).unwrap();
+        store.write_at(0, &[1; 8]).unwrap();
+        drop(dir_flushes::take());
+        store.sync().unwrap();
+        assert!(
+            dir_flushes::take().contains(&root.path().to_path_buf()),
+            "the sync that acknowledges the first record flushes the directory's name"
+        );
+    }
+
+    /// `open` makes every directory on the way to the log's own. Each of
+    /// those names is flushed by the open that made it, outermost first,
+    /// and before anything else in the open can fail.
+    #[test]
+    fn test_directories_made_above_the_log_are_flushed_by_the_open_that_made_them() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path().join("data");
+        let wal = data.join("wal");
+        let path = wal.join("log");
+
+        drop(dir_flushes::take());
+        steps::fail_the_next_small_file_flush();
+        assert!(SegmentedStore::open(&path, 16).is_err());
+        assert_eq!(
+            dir_flushes::take(),
+            [root.path().to_path_buf(), data.clone()],
+            "`data` in the root and `wal` in `data`, though the open failed after"
+        );
+
+        // The next open finds them all in place and flushes nothing above
+        // the log directory until its first sync, which flushes `wal`.
+        let store = SegmentedStore::open(&path, 16).unwrap();
+        let at_open = dir_flushes::take();
+        assert!(!at_open.contains(&root.path().to_path_buf()), "{at_open:?}");
+        assert!(!at_open.contains(&data), "{at_open:?}");
+        store.sync().unwrap();
+        assert_eq!(dir_flushes::take(), [path, wal]);
+    }
+
+    /// A log directory that only needs itself made flushes nothing at open
+    /// but what it wrote inside.
+    #[test]
+    fn test_an_open_with_nothing_to_make_above_flushes_nothing_above() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("log");
+        drop(dir_flushes::take());
+        let _store = SegmentedStore::open(&path, 16).unwrap();
+        assert!(dir_flushes::take().iter().all(|dir| dir == &path));
     }
 
     #[test]
