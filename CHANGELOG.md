@@ -18,6 +18,56 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.8.0] - 2026-12-12
+
+A single-writer lock at open, a build for crash tests, and two fixes those
+crash tests found. Nothing on disk changes. The MSRV stays 1.85.
+
+### Added
+
+- **`WalConfig::with_lock`** (and `lock`): an open takes a lock before it
+  reads anything, and a second open of the same log, in another process or
+  this one, fails with the new **`WalError::Locked { path }`**. The lock is a
+  file next to the log (`<file>.lock`, or `LOCK` in a segmented log's
+  directory), held until the `Wal` is dropped and let go by the operating
+  system when the process ends. Off by default. Rust 1.89 and later use the
+  standard library's `File::try_lock`; older compilers use a fallback (no
+  sharing on Windows, a process-id file on Unix), detected by a new build
+  script. The cost is one file opened and locked at open.
+- **`--cfg outage`**: the stores do their file system calls through the
+  `outage` crash-test kit's `outage::fs`, which serves the paths of a
+  simulated disk and passes every other path to `std::fs`. Never part of a
+  normal build. `tests/crash.rs` uses it to open a single-file log and a
+  segmented log on every state a power cut could leave at every point of a
+  workload, and a crate that crash-tests its own store over wal-db gets
+  wal-db's files on the simulated disk with the same cfg. `--cfg
+  windows_path` builds the Windows directory-flush path (none) on Unix, so
+  one host can check both.
+
+### Fixed
+
+- **Windows: `truncate_before` returned before its new head was durable.**
+  The head marker is written to a temporary file, flushed, and renamed. On
+  Unix the directory flush that follows makes the rename durable; on Windows
+  no directory can be flushed, and nothing else was. A power loss just after
+  the call returned could leave the old marker and bring back the records
+  the call dropped, against its docs. The renamed file is now flushed under
+  its new name, which carries the name change. The same applies to the meta
+  file written once when a segmented log is made. Cost: one open and one
+  flush per head move, on Windows only.
+- **Strict open refused a segmented log after a power cut during an append
+  that spans two segments.** When the end of the first segment's part was
+  lost and the second segment's part reached the disk, the short segment
+  read as a hole, and `OpenPolicy::Strict` refused the log as unreadable.
+  None of the lost bytes were acknowledged. A segment shorter than its full
+  size before the end of the log now reads as zeros where its bytes are
+  missing, as a gap in a single file does, so strict open cuts such a torn
+  tail like any other and still refuses when intact records follow. A
+  missing segment file still ends the read. The default policy already cut
+  there and is unchanged.
+
+---
+
 ## [1.7.0] - 2026-12-10
 
 One new method. Nothing on disk changes and nothing else moved.
@@ -939,7 +989,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/jamesgober/wal-db/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jamesgober/wal-db/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/jamesgober/wal-db/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/jamesgober/wal-db/compare/v1.6.0...v1.6.1

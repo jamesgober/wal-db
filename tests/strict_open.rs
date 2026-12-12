@@ -271,6 +271,73 @@ fn segmented_strict_refuses_mid_log_damage_and_leaves_segments_unchanged() {
     assert!(wal.truncated_on_open() > 0);
 }
 
+/// Shorten `segment` by `by` bytes, as a power cut that lost the end of a
+/// write to it leaves it.
+fn shorten(segment: &Path, by: u64) {
+    let file = OpenOptions::new().write(true).open(segment).unwrap();
+    let len = file.metadata().unwrap().len();
+    file.set_len(len - by).unwrap();
+}
+
+/// A power cut during an append that spans two segments: the end of the
+/// first segment's part was lost, the second segment's part reached the
+/// disk. Nothing in it was acknowledged, so strict cuts it like any torn
+/// tail. Before 1.8 the short segment read as a hole, and strict refused.
+#[test]
+fn segmented_strict_cuts_a_record_torn_across_two_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    // Records until one starts in a segment and ends in the next; it is the
+    // last one written.
+    let mut records: Vec<Vec<u8>> = Vec::new();
+    let start = {
+        let wal = Wal::open_segmented(dir.path(), 64).unwrap();
+        loop {
+            let record = format!("record number {}", records.len()).into_bytes();
+            let lsn = wal.append_and_sync(&record).unwrap().get();
+            let end = lsn + 8 + record.len() as u64;
+            records.push(record);
+            if lsn / 64 != (end - 1) / 64 {
+                break lsn;
+            }
+        }
+    };
+    let first = dir.path().join(format!("{:020}.wal", start / 64));
+    shorten(&first, 64 - start % 64);
+    // Only the part in the later segment is left, after a gap.
+    let wal = Wal::open_segmented_with(dir.path(), 64, strict()).unwrap();
+    assert_eq!(read_all(&wal), records[..records.len() - 1].to_vec());
+    assert!(wal.truncated_on_open() > 0);
+}
+
+/// A short segment in the middle of a log, with intact records after it: a
+/// hole in what was acknowledged. Strict refuses; the default cuts there.
+#[test]
+fn segmented_strict_refuses_a_short_middle_segment() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let wal = Wal::open_segmented(dir.path(), 64).unwrap();
+        for i in 0..40 {
+            let _ = wal
+                .append_and_sync(format!("record number {i}").as_bytes())
+                .unwrap();
+        }
+    }
+    let files = segment_files(dir.path());
+    assert!(files.len() > 6);
+    shorten(&files[3].0, 2);
+    let before = segment_files(dir.path());
+
+    let refused = Wal::open_segmented_with(dir.path(), 64, strict());
+    assert!(
+        matches!(refused, Err(WalError::Corruption { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(segment_files(dir.path()), before);
+
+    let wal = Wal::open_segmented(dir.path(), 64).unwrap();
+    assert!(wal.truncated_on_open() > 0);
+}
+
 #[test]
 fn segmented_strict_refuses_a_missing_middle_segment() {
     let dir = tempfile::tempdir().unwrap();

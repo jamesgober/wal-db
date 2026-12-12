@@ -17,7 +17,6 @@
 use std::{
     collections::HashMap,
     ffi::OsStr,
-    fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -27,6 +26,7 @@ use std::{
 };
 
 use crate::{
+    disk::{self as fs, File, OpenOptions},
     error::{Result, WalError},
     store::{
         WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
@@ -183,16 +183,7 @@ impl SegmentedStore {
             ));
         }
         let dir = dir.as_ref().to_path_buf();
-        let made_above = missing_above(&dir);
-        fs::create_dir_all(&dir).map_err(|e| WalError::io("creating the log directory", e))?;
-        // The names of the directories made on the way are flushed here,
-        // before anything else can fail: the next open would find them in
-        // place and could not tell that they were never flushed. The log
-        // directory's own name is left to the first sync, at every open.
-        for made in &made_above {
-            sync_dir(&parent_dir(made))
-                .map_err(|e| WalError::io("flushing a directory above the log", e))?;
-        }
+        make_log_dir(&dir)?;
 
         // Every segment, by index, with its file length.
         let mut found: Vec<(u64, u64)> = Vec::new();
@@ -484,6 +475,24 @@ impl SegmentedStore {
     }
 }
 
+/// Make the log directory `dir` and any directory missing above it.
+///
+/// The names of the directories made on the way are flushed here, before
+/// anything else can fail: the next open would find them in place and could
+/// not tell that they were never flushed. The log directory's own name is
+/// left to the first sync, at every open. Called by the open, and before it
+/// by an open that takes the lock (which lives in the directory), so the
+/// directories above are flushed by whichever call makes them.
+pub(crate) fn make_log_dir(dir: &Path) -> Result<()> {
+    let made_above = missing_above(dir);
+    fs::create_dir_all(dir).map_err(|e| WalError::io("creating the log directory", e))?;
+    for made in &made_above {
+        sync_dir(&parent_dir(made))
+            .map_err(|e| WalError::io("flushing a directory above the log", e))?;
+    }
+    Ok(())
+}
+
 /// The directories above `dir` that do not exist yet, outermost first: the
 /// ones `create_dir_all(dir)` will make besides `dir` itself.
 fn missing_above(dir: &Path) -> Vec<PathBuf> {
@@ -531,8 +540,32 @@ fn write_small_file(
     durable_sync(&file).map_err(|e| WalError::io(what, e))?;
     // Windows refuses to rename a file that still has an open handle.
     drop(file);
-    fs::rename(&tmp, dir.join(name)).map_err(|e| WalError::io(what, e))?;
-    sync_dir(dir).map_err(|e| WalError::io("flushing the log directory", e))
+    let path = dir.join(name);
+    fs::rename(&tmp, &path).map_err(|e| WalError::io(what, e))?;
+    sync_dir(dir).map_err(|e| WalError::io("flushing the log directory", e))?;
+    flush_renamed(&path).map_err(|e| WalError::io(what, e))
+}
+
+/// Make a rename durable where no directory can be flushed: flush the file
+/// under its new name. The name is part of the file's own record, which the
+/// flush writes, and outage's ordered rule for names (a name change is
+/// durable at the next flush of a file) says the same. Before 1.8 the head
+/// marker's rename was flushed by nothing on Windows, so a power loss just
+/// after `truncate_before` returned could bring back the records it dropped,
+/// against its docs. Costs one open and one flush per marker written, on
+/// this path only: at a head move, and once when a log is made.
+#[cfg(any(not(unix), windows_path))]
+fn flush_renamed(path: &Path) -> io::Result<()> {
+    // Write access: Windows flushes only a handle that can write.
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.sync_all()
+}
+
+/// On Unix the directory flush made the rename durable.
+#[cfg(all(unix, not(windows_path)))]
+#[allow(clippy::unnecessary_wraps)]
+fn flush_renamed(_path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Check `segment_size` against the size the log in `dir` was written with,
@@ -666,7 +699,24 @@ impl WalStore for SegmentedStore {
             filled += got;
             pos += got as u64;
             if got < want {
-                break; // short read within a segment: the log ends here
+                // A segment shorter than its full size while the log goes on
+                // past it: a power cut lost the bytes at the end of this
+                // segment, though a later write to the next one reached the
+                // disk. Nothing past a sync is lost that way, so none of it was
+                // acknowledged. Those bytes read as zeros, as a gap in a single
+                // file does (see `WalStore::write_at`), so the open scan and the
+                // strict check see what lies beyond them. Before 1.8 the read
+                // stopped here, and a strict open refused the log as unreadable.
+                // A missing segment file still ends the read.
+                let segment_end = (index + 1).saturating_mul(self.segment_size);
+                if segment_end <= self.max_written.load(Ordering::Acquire) {
+                    let gap = want - got;
+                    buf[filled..filled + gap].fill(0);
+                    filled += gap;
+                    pos += gap as u64;
+                    continue;
+                }
+                break; // short read within the last segment: the log ends here
             }
         }
         Ok(filled)
@@ -1510,6 +1560,34 @@ mod tests {
 
         let mut buf = [0u8; 16];
         assert_eq!(store.read_at(0, &mut buf).unwrap(), 10);
+    }
+
+    #[test]
+    fn test_a_short_segment_before_the_last_reads_as_zeros() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(dir.path(), 8).unwrap();
+            store.write_at(0, b"abcdefghijklmnopqrst").unwrap();
+            store.sync().unwrap();
+        }
+        // A power cut took the last two bytes of segment 1 (`op`), while
+        // segment 2 reached the disk.
+        let middle = std::fs::OpenOptions::new()
+            .write(true)
+            .open(dir.path().join(segment_name(1)))
+            .unwrap();
+        middle.set_len(6).unwrap();
+        drop(middle);
+        let store = SegmentedStore::open(dir.path(), 8).unwrap();
+        assert_eq!(store.len().unwrap(), 20);
+        let mut buf = [0xFFu8; 20];
+        assert_eq!(store.read_at(0, &mut buf).unwrap(), 20);
+        assert_eq!(&buf, b"abcdefghijklmn\0\0qrst");
+
+        // A missing segment file still ends the read.
+        std::fs::remove_file(dir.path().join(segment_name(1))).unwrap();
+        let store = SegmentedStore::open(dir.path(), 8).unwrap();
+        assert_eq!(store.read_at(0, &mut buf).unwrap(), 8);
     }
 
     #[test]

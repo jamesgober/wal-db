@@ -122,10 +122,23 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 #![deny(clippy::missing_safety_doc)]
 
+// The file system the stores use: `std::fs`, or under `--cfg outage` the
+// crash-test kit's stand-in for it, which serves the paths of a simulated
+// disk and passes every other path to `std::fs` unchanged. A crate that
+// crash-tests its own store over a wal-db log builds with that cfg, and the
+// log's files then live on the simulated disk with the rest.
+#[cfg(outage)]
+pub(crate) use outage::fs as disk;
+#[cfg(not(outage))]
+pub(crate) use std::fs as disk;
+
 mod commit;
 mod config;
 mod crc;
 mod error;
+// The opens that take the lock are not built under loom.
+#[cfg_attr(loom, allow(dead_code))]
+mod lock;
 mod lsn;
 mod record;
 mod segment;

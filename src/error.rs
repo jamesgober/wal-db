@@ -77,6 +77,20 @@ pub enum WalError {
         /// The underlying serialization error, as text.
         detail: String,
     },
+
+    /// The log is already open with its lock held, by another process or
+    /// another handle in this one.
+    ///
+    /// Produced only by an open that asked for the single-writer lock
+    /// ([`WalConfig::with_lock`](crate::WalConfig::with_lock)), before it
+    /// reads or changes anything. `path` is the lock file. Retrying succeeds
+    /// once the other handle is dropped or its process ends.
+    ///
+    /// Since 1.8.0.
+    Locked {
+        /// The lock file another open holds.
+        path: std::path::PathBuf,
+    },
 }
 
 impl WalError {
@@ -117,6 +131,9 @@ impl fmt::Display for WalError {
             WalError::Encoding { detail } => {
                 write!(f, "typed record codec error: {detail}")
             }
+            WalError::Locked { path } => {
+                write!(f, "the log is already open: {} is held", path.display())
+            }
         }
     }
 }
@@ -127,7 +144,8 @@ impl std::error::Error for WalError {
             WalError::Io { source, .. } => Some(source),
             WalError::RecordTooLarge { .. }
             | WalError::Corruption { .. }
-            | WalError::Encoding { .. } => None,
+            | WalError::Encoding { .. }
+            | WalError::Locked { .. } => None,
         }
     }
 }
@@ -152,6 +170,7 @@ impl ForgeError for WalError {
             WalError::RecordTooLarge { .. } => "RecordTooLarge",
             WalError::Corruption { .. } => "Corruption",
             WalError::Encoding { .. } => "Encoding",
+            WalError::Locked { .. } => "Locked",
         }
     }
 

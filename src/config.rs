@@ -170,6 +170,7 @@ pub struct WalConfig {
     recovery_policy: RecoveryPolicy,
     open_policy: OpenPolicy,
     secure_delete: bool,
+    lock: bool,
 }
 
 impl WalConfig {
@@ -189,6 +190,7 @@ impl WalConfig {
             recovery_policy: RecoveryPolicy::StopAtFirstError,
             open_policy: OpenPolicy::TruncateTail,
             secure_delete: false,
+            lock: false,
         }
     }
 
@@ -301,6 +303,71 @@ impl WalConfig {
     #[must_use]
     pub const fn secure_delete(self) -> bool {
         self.secure_delete
+    }
+
+    /// Take a single-writer lock at open, so a second open of the same log
+    /// fails with [`WalError::Locked`](crate::WalError::Locked) while this one
+    /// is open. Off by default.
+    ///
+    /// Two handles appending to one log write over each other's records,
+    /// because each keeps its own idea of where the log ends. Nothing in the
+    /// files can catch that afterwards. With the lock, the second
+    /// [`Wal::open_with`](crate::Wal::open_with) or
+    /// [`Wal::open_segmented_with`](crate::Wal::open_segmented_with) is
+    /// refused before it reads or changes anything, whether it runs in
+    /// another process or this one.
+    ///
+    /// The lock is a file next to the log: `<file>.lock` (the log's name with
+    /// `.lock` added) for a single-file log, `LOCK` in a segmented log's
+    /// directory. It is taken before recovery and held until the
+    /// [`Wal`](crate::Wal) is dropped. The file stays, except with the Unix
+    /// fallback described below, which removes it. It is advisory: only
+    /// opens that ask for it are stopped. The operating system lets go of it
+    /// when the process ends, however it ends.
+    ///
+    /// Built with Rust 1.89 or later it is the standard library's file lock
+    /// (`flock` on Unix, `LockFileEx` on Windows). Older compilers, down to
+    /// the 1.85 MSRV, get a fallback: on Windows the lock file is opened with
+    /// no sharing, which holds the same way; on Unix the lock file names the
+    /// owner's process id, a lock left by a process that has ended is taken
+    /// over, and two processes taking over the same stale lock at once are
+    /// not kept apart.
+    ///
+    /// A store handed to
+    /// [`Wal::with_store_and_config`](crate::Wal::with_store_and_config) is
+    /// not locked: the caller opened it. Builds with `--cfg outage` (crash
+    /// tests on a simulated disk) take no lock.
+    ///
+    /// The cost is one file opened, locked and written at open, and one file
+    /// handle held while the log is open. Appends, syncs and reads are
+    /// unchanged.
+    ///
+    /// ```
+    /// use wal_db::{Wal, WalConfig, WalError};
+    /// # fn main() -> Result<(), WalError> {
+    /// # let dir = tempfile::tempdir().map_err(WalError::from)?;
+    /// # let path = dir.path().join("log.wal");
+    /// let config = WalConfig::new().with_lock(true);
+    /// let wal = Wal::open_with(&path, config)?;
+    /// assert!(matches!(
+    ///     Wal::open_with(&path, config),
+    ///     Err(WalError::Locked { .. })
+    /// ));
+    /// drop(wal);
+    /// let _again = Wal::open_with(&path, config)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn with_lock(mut self, on: bool) -> Self {
+        self.lock = on;
+        self
+    }
+
+    /// Whether an open takes the single-writer lock.
+    #[must_use]
+    pub const fn lock(self) -> bool {
+        self.lock
     }
 }
 

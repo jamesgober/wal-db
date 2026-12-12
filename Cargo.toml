@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "wal-db"
-version = "1.7.0"
+version = "1.8.0"
 
 rust-version = "1.85"
 edition = "2024"
@@ -49,7 +49,7 @@ path = "src/lib.rs"
 # `loom` is a build-time cfg (`RUSTFLAGS="--cfg loom"`), not a Cargo feature, so
 # it is declared here to satisfy the `unexpected_cfgs` lint under `-D warnings`.
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(outage)', 'cfg(windows_path)'] }
 
 [features]
 # Default surface is minimal: a byte-record log. Typed records are opt-in.
@@ -96,6 +96,16 @@ libc = "0.2"
 # a normal build.
 [target.'cfg(loom)'.dependencies]
 loom = "0.7"
+
+# `outage` is a build-time cfg too (`RUSTFLAGS="--cfg outage"`): the stores
+# then do their file system calls through the crash-test kit's `outage::fs`,
+# which serves the paths of a simulated disk and passes every other path to
+# `std::fs`. For crash tests here (`tests/crash.rs`) and in the crates built
+# on this log. Never pulled into a normal build. `--cfg windows_path` as well
+# builds the Windows code path for the directory flush (none) on a Unix host,
+# so one machine can crash-test both.
+[target.'cfg(outage)'.dependencies]
+outage = "0.9"
 
 [[bench]]
 name    = "wal_bench"
