@@ -83,7 +83,7 @@ When `sync` returns an error the records are not durable, and the handle stops a
 
 ```toml
 [dependencies]
-wal-db = "1.7"
+wal-db = "1.8"
 ```
 
 <br>
@@ -179,6 +179,10 @@ let wal = Wal::open_with(&path, config)?;
 # }
 ```
 
+### One writer at a time
+
+Two handles appending to one log write over each other's records. `WalConfig::with_lock(true)` makes an open take a lock first (a `.lock` file next to a single-file log, `LOCK` in a segmented log's directory), so a second open, in this process or another, fails with `WalError::Locked` before it reads or changes anything. The lock is held until the `Wal` is dropped and goes with the process however it ends. It is off by default. See the [`WalConfig` reference](./docs/API.md#walconfig) for the fallback used by compilers older than 1.89.
+
 <br>
 
 ## Concurrency and group commit
@@ -261,7 +265,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.7", features = ["pack-io-2"] }
+wal-db = { version = "1.8", features = ["pack-io-2"] }
 ```
 
 ```rust
@@ -393,9 +397,12 @@ cargo test --test torn_write                    # torn-write recovery property t
 cargo test --test durability                    # durability across a real process restart
 cargo test --test segmented                     # segment rotation and spanning records
 RUSTFLAGS="--cfg loom" cargo test --test loom_wal  # model-checked concurrency
+RUSTFLAGS="--cfg outage" cargo test --test crash   # power cuts at every point
 cargo +nightly fuzz run recover                 # fuzz the recovery path
 cargo bench --bench wal_bench                    # append and commit throughput
 ```
+
+The `outage` run builds the stores over the [`outage`](https://crates.io/crates/outage) crash-test kit's simulated disk and opens the log on every state a power cut could leave at every point of a workload, on a single file and on a segmented log: every synced record survives, and nothing before the tail is damaged. Adding `--cfg windows_path` on a Unix host runs the Windows code path (no directory flush) there. A crate built on wal-db that crash-tests its own store with the same kit gets wal-db's files on the simulated disk too, by building with the same cfg.
 
 The `loom` run model-checks the lock-free append and the group-commit handshake: it explores every meaningful thread interleaving and asserts no overlapping records, no reorder, and at most one fsync per syncer. The `fuzz` run feeds arbitrary bytes to the recovery path and proves it never panics or over-allocates.
 

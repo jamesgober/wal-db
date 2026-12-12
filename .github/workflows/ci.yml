@@ -57,6 +57,31 @@ jobs:
         env:
           RUSTFLAGS: "--cfg loom"
 
+  crash:
+    name: Crash (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            os: ubuntu-latest
+            cfg: "--cfg outage"
+          - name: Linux, Windows code path
+            os: ubuntu-latest
+            cfg: "--cfg outage --cfg windows_path"
+          - name: Windows
+            os: windows-latest
+            cfg: "--cfg outage"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Power cuts at every point
+        run: cargo test --test crash
+        env:
+          RUSTFLAGS: ${{ matrix.cfg }}
+
   fuzz:
     name: Fuzz (recovery)
     runs-on: ubuntu-latest

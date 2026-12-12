@@ -879,6 +879,8 @@ impl WalConfig {
     pub const fn open_policy(self) -> OpenPolicy;                     // since 1.1
     pub const fn with_secure_delete(self, on: bool) -> Self;          // since 1.5
     pub const fn secure_delete(self) -> bool;                         // since 1.5
+    pub const fn with_lock(self, on: bool) -> Self;                   // since 1.8
+    pub const fn lock(self) -> bool;                                  // since 1.8
 }
 ```
 
@@ -938,6 +940,46 @@ let checkpoint = wal.append(b"next")?;
 wal.sync()?;
 // The bytes of "applied" are zeros on disk once this returns.
 wal.truncate_before(checkpoint)?;
+# Ok(())
+# }
+```
+
+**`lock`** (since 1.8): take a single-writer lock at open. Off by default.
+Two handles appending to one log write over each other's records, since each
+keeps its own idea of where the log ends, and nothing in the files can catch
+that afterwards. With the lock, a second [`Wal::open_with`](#walopen_with) or
+`open_segmented_with` of the same log, in another process or this one, fails
+with [`WalError::Locked`](#walerror) before it reads or changes anything.
+
+- The lock is a file next to the log: `<file>.lock` for a single-file log
+  (`app.wal` gets `app.wal.lock`), `LOCK` inside a segmented log's directory.
+  It is taken before recovery and held until the `Wal` is dropped. The file
+  stays (the Unix fallback below removes it); the lock does not.
+- The operating system lets go of it when the process ends, however it ends.
+- It is advisory: only opens that ask for it are stopped.
+- Built with Rust 1.89 or later it is the standard library's `File::try_lock`
+  (`flock` on Unix, `LockFileEx` on Windows). With older compilers, down to
+  the 1.85 MSRV: on Windows the lock file is opened with no sharing, which
+  holds the same way; on Unix the lock file names the owner's process id, a
+  lock left by a process that has ended is taken over, and two processes
+  taking over the same stale lock at the same moment are not kept apart.
+- A store passed to `with_store_and_config` is not locked. A build with
+  `--cfg outage` takes no lock (the simulated disk has none).
+
+The cost is one file opened, locked and written at open, and one handle held
+while the log is open. Appends, syncs and reads are unchanged.
+
+```rust
+use wal_db::{Wal, WalConfig, WalError};
+
+# fn main() -> Result<(), WalError> {
+# let dir = tempfile::tempdir().map_err(WalError::from)?;
+# let path = dir.path().join("app.wal");
+let config = WalConfig::new().with_lock(true);
+let wal = Wal::open_with(&path, config)?;
+assert!(matches!(Wal::open_with(&path, config), Err(WalError::Locked { .. })));
+drop(wal);
+let _wal = Wal::open_with(&path, config)?;
 # Ok(())
 # }
 ```
@@ -1368,6 +1410,7 @@ pub enum WalError {
     RecordTooLarge { len: usize, max: u32 },
     Corruption { offset: u64, reason: &'static str },
     Encoding { detail: String },
+    Locked { path: PathBuf },                                // since 1.8
 }
 ```
 
@@ -1383,6 +1426,7 @@ arm.
 | `RecordTooLarge` | The record exceeds [`max_record_size`](#walconfig). The log is unchanged. | Split the payload or raise the limit. |
 | `Corruption` | Recovery reached a record that is incomplete or fails its checksum, at byte `offset`. Also returned by open under [`OpenPolicy::Strict`](#openpolicy) when intact data follows a damaged record at `offset`; nothing is cut. | Everything after `offset` is untrustworthy; stop and investigate. `is_fatal()` returns `true`. |
 | `Encoding` | A typed record (the `pack-io` feature) failed to encode or decode; `detail` is the codec error's message. | Check the value or the type being decoded into. |
+| `Locked` | An open that asked for the [single-writer lock](#walconfig) found it held by another open, in another process or this one. `path` is the lock file. Nothing was read or changed. | Retry once the other handle is dropped or its process has ended. |
 
 ```rust
 use wal_db::WalError;

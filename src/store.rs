@@ -10,7 +10,6 @@
 //! appendable medium.
 
 use std::{
-    fs::{File, OpenOptions},
     io,
     path::{Path, PathBuf},
     sync::{
@@ -19,7 +18,10 @@ use std::{
     },
 };
 
-use crate::error::{Result, WalError};
+use crate::{
+    disk::{File, OpenOptions},
+    error::{Result, WalError},
+};
 
 /// A byte-addressable, append-only store with an explicit durability barrier.
 ///
@@ -453,7 +455,7 @@ pub(crate) fn durable_sync(file: &File) -> io::Result<()> {
 /// I/O error is returned. Plain `fsync` on macOS, where `F_FULLFSYNC` is not
 /// dependable on a directory; callers flush the directory first, so the file
 /// flush that follows empties the drive's write cache behind it.
-#[cfg(unix)]
+#[cfg(all(unix, not(windows_path)))]
 pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     dir_flushes::note(dir);
@@ -479,8 +481,9 @@ pub(crate) fn sync_dir(dir: &Path) -> io::Result<()> {
 /// the journal on disk in its own time, so a file created, renamed, or removed
 /// is not durable the moment the call returns. Nothing may rest on such a
 /// change alone: whatever has to survive a power loss is carried by the flush
-/// of a file (see `SegmentedStore::truncate`).
-#[cfg(not(unix))]
+/// of a file (see `SegmentedStore::truncate`). Built on Unix too under
+/// `--cfg windows_path`, so a crash test can run this path there.
+#[cfg(any(not(unix), windows_path))]
 pub(crate) fn sync_dir(_dir: &Path) -> io::Result<()> {
     #[cfg(test)]
     dir_flushes::note(_dir);

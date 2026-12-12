@@ -86,6 +86,8 @@ pub struct Wal<S = FileStore> {
     commit: Commit,
     /// Bytes the open scan cut from the end of the store.
     truncated_on_open: u64,
+    /// The single-writer lock, when the open took one; let go on drop.
+    _lock: Option<crate::lock::LogLock>,
 }
 
 #[cfg(not(loom))]
@@ -145,8 +147,12 @@ impl Wal<FileStore> {
     /// # }
     /// ```
     pub fn open_with(path: impl AsRef<Path>, config: WalConfig) -> Result<Self> {
+        let path = path.as_ref();
+        let lock = take_lock(config, || Ok(crate::lock::file_lock_path(path)))?;
         let store = FileStore::open(path)?.with_secure_delete(config.secure_delete());
-        Self::with_store_and_config(store, config)
+        let mut wal = Self::with_store_and_config(store, config)?;
+        wal._lock = lock;
+        Ok(wal)
     }
 }
 
@@ -205,10 +211,38 @@ impl Wal<crate::segment::SegmentedStore> {
         segment_size: u64,
         config: WalConfig,
     ) -> Result<Self> {
+        let dir = dir.as_ref();
+        // The lock lives in the directory, so it is made first, the same way
+        // the store's open makes it. A zero segment size is left to the
+        // store to refuse.
+        let lock = if segment_size == 0 {
+            None
+        } else {
+            take_lock(config, || {
+                crate::segment::make_log_dir(dir)?;
+                Ok(crate::lock::dir_lock_path(dir))
+            })?
+        };
         let store = crate::segment::SegmentedStore::open(dir, segment_size)?
             .with_secure_delete(config.secure_delete());
-        Self::with_store_and_config(store, config)
+        let mut wal = Self::with_store_and_config(store, config)?;
+        wal._lock = lock;
+        Ok(wal)
     }
+}
+
+/// The single-writer lock, when `config` asks for one: at the path `path`
+/// gives, before anything of the log is read. None under `--cfg outage`,
+/// whose simulated disk has no locks.
+#[cfg(not(loom))]
+fn take_lock(
+    config: WalConfig,
+    path: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<Option<crate::lock::LogLock>> {
+    if !config.lock() || cfg!(outage) {
+        return Ok(None);
+    }
+    crate::lock::LogLock::acquire(path()?).map(Some)
 }
 
 impl<S: WalStore> Wal<S> {
@@ -270,6 +304,7 @@ impl<S: WalStore> Wal<S> {
             head: AtomicU64::new(head),
             commit: Commit::opened(recovered.end, recovered.last),
             truncated_on_open: recovered.cut,
+            _lock: None,
         })
     }
 
