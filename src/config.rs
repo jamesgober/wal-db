@@ -94,6 +94,25 @@ pub enum OpenPolicy {
     /// The default, and the behaviour of every 1.0 release. A torn tail is cut
     /// and the log opens with a clean append boundary. Damage in the middle of
     /// the log is cut the same way, together with every intact record after it.
+    ///
+    /// # Damage at the start of a log
+    ///
+    /// When the first record is the one that does not verify, cutting would
+    /// empty the log, so both policies refuse with
+    /// [`WalError::Corruption`](crate::WalError::Corruption): what is there
+    /// may be no log at all. The exception (since 1.8.1) is a record that
+    /// ends exactly where the store ends. That is the last write, cut short
+    /// by a power loss after the file had grown, and it is cut like any other
+    /// damaged final record. So damage to the only record of a log, synced or
+    /// not, is cut too, unless the store knows the record was on the disk
+    /// ([`WalStore::synced_to`](crate::WalStore::synced_to)): then it is
+    /// refused. A single-file log keeps no such mark. A segmented log's is
+    /// brought up at every open and every 8 MiB after that.
+    /// [`Wal::truncated_on_open`](crate::Wal::truncated_on_open) reports what
+    /// was cut.
+    ///
+    /// Several records appended before the first sync of a log, and all cut
+    /// short, are refused: the first does not end where the store ends.
     TruncateTail,
 
     /// Cut a damaged final record, but refuse to open if intact data follows the

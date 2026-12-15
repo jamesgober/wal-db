@@ -18,6 +18,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.8.1] - 2026-12-15
+
+One fix to what an open refuses. Nothing on disk changes and no API moved.
+
+### Fixed
+
+- **A power loss during the first write to a log could make the log refuse to
+  open.** When the file had grown to its full length but not all of the
+  record had reached the disk, the open took it for damage, or for a file
+  that is not a log, and returned `Corruption` under both open policies.
+  Nothing in such a log was acknowledged. A record at the start of a log that
+  ends exactly where the store ends is now cut as a torn write, as a damaged
+  final record further into a log always was. It takes a record that spans
+  disk blocks, and it matters most to a program that starts a new log often.
+  Found on the simulated disk of the `outage` kit, not on a real one. Present
+  since 1.4.0.
+
+  The cost: if the only record of a log is damaged later, after it was
+  synced, the open cuts it where it used to refuse. A segmented log still
+  refuses when the record lies below its synced mark, which is brought up at
+  every open and every 8 MiB after that; a single-file log keeps no mark.
+  `Wal::truncated_on_open` reports what was cut.
+
+  Everything else at the start of a log is refused as before: a record with
+  anything behind it, a length above the limit, a file that is not a log.
+
+---
+
 ## [1.8.0] - 2026-12-12
 
 A single-writer lock at open, a build for crash tests, and two fixes those

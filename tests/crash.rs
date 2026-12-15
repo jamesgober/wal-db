@@ -201,3 +201,64 @@ fn test_a_segmented_log_keeps_every_synced_record_and_its_head_across_a_power_cu
     // Small enough to check every state the model allows, at every point.
     assert!(report.exhaustive && report.states_checked > 0, "{report:?}");
 }
+
+/// Record `i` of the torn-write workload: longer than a block of the disk.
+fn long_record(i: usize) -> Vec<u8> {
+    vec![i as u8 + 1; 700 + i]
+}
+
+/// Three long records, synced one at a time, on the log `open` opens, with
+/// the power cut at every point. Every synced record is there whole, and the
+/// log opens.
+fn torn_records<S: wal_db::WalStore>(open: impl Fn(&Path) -> Result<Wal<S>, WalError>) {
+    let every = outage::Budget::new(1 << 12, 1 << 20);
+    let report = outage()
+        .budget(every)
+        .recovery(every)
+        .run(
+            |root: &Path, acks| {
+                let wal = open(&root.join("log"))?;
+                // The empty log is on the disk, and the kit cuts the power
+                // from here on, so inside the first record too.
+                wal.sync()?;
+                acks.push(0);
+                for i in 0..3 {
+                    let _ = wal.append_and_sync(&long_record(i))?;
+                    acks.push(i + 1);
+                }
+                Ok::<(), WalError>(())
+            },
+            |root: &Path, acked: &[usize]| {
+                let wal = open(&root.join("log")).map_err(|e| e.to_string())?;
+                let mut found = 0;
+                for entry in wal.iter().map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| format!("a damaged record: {e}"))?;
+                    if entry.data() != long_record(found) {
+                        return Err(format!("record {found} is not what was written"));
+                    }
+                    found += 1;
+                }
+                let synced = acked.last().copied().unwrap_or(0);
+                if found < synced {
+                    return Err(format!("{synced} records synced, {found} found"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    // Small enough to check every state the model allows, at every point.
+    assert!(report.exhaustive && report.states_checked > 0, "{report:?}");
+}
+
+/// A power cut can tear a record that spans blocks with the file already at
+/// its full length, the first record of a log as much as a later one. A
+/// segment of 1,000 bytes splits the records over two files as well.
+#[test]
+fn test_a_torn_record_is_cut_wherever_it_is() {
+    for policy in [OpenPolicy::TruncateTail, OpenPolicy::Strict] {
+        let config = WalConfig::new().with_open_policy(policy);
+        torn_records(|path| Wal::open_with(path, config));
+        torn_records(|path| Wal::open_segmented_with(path, 1_000, config));
+        torn_records(|path| Wal::open_segmented_with(path, 4_096, config));
+    }
+}
