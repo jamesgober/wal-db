@@ -1001,7 +1001,8 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
     // bytes, so the buffer is refilled per record rather than reallocated.
     let mut payload = Vec::new();
 
-    // How the scan stopped: only an incomplete frame is a torn write.
+    // How the scan stopped: an incomplete frame, or a last one whose bytes did
+    // not all arrive, is a torn write.
     let mut stop = Stop::Torn;
     while offset < physical {
         if store.read_at(offset, &mut header)? < HEADER_LEN {
@@ -1034,7 +1035,14 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
             break; // incomplete payload: torn tail
         }
         if !record::verify(&header, &payload, parsed.crc) {
-            stop = Stop::Damaged;
+            // A frame that ends where the store ends is the last write, cut
+            // short: the length of a file can reach the disk before all of
+            // its bytes do. Not so below the store's mark, where everything
+            // is known to have been on the disk.
+            let end = payload_start.saturating_add(u64::from(parsed.len));
+            if end < physical || end <= store.synced_to()? {
+                stop = Stop::Damaged;
+            }
             break;
         }
 
@@ -1058,9 +1066,10 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
                 "an intact record is longer than max_record_size",
             ));
         }
-        // Nothing at the head verifies, and what is there is a whole frame
-        // that does not check (or a length past the limit), not a write cut
-        // short: this is not a log, or one damaged from its first record.
+        // Nothing at the head verifies, and what is there is not a write cut
+        // short: a frame that does not check with more behind it, or one the
+        // store knows was on the disk, or a length past the limit. This is
+        // not a log, or one damaged from its first record.
         // Cutting would empty it, so refuse under every policy (after the
         // strict checks below, which say more when they apply).
         let refuse_at_head = offset == head && stop != Stop::Torn;

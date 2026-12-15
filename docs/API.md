@@ -1059,6 +1059,19 @@ contains a framed record, and random bytes matching a checksum by chance (about
 one in 2^32 per offset whose length field is plausible). Every refusal fails
 closed; reopening with `TruncateTail` after inspection cuts as before.
 
+Damage at the start of a log: when the first record is the one that does not
+verify, cutting would empty the log, so both policies refuse: what is there may be
+no log at all. The exception (since 1.8.1) is a record that ends exactly where the
+store ends. That is the last write, cut short by a power loss after the file had
+grown, and it is cut like any other damaged final record. The cost of that rule:
+damage to the only record of a log is cut too, even if the record was synced,
+unless the store knows it was on the disk (`WalStore::synced_to`), in which case it
+is refused. A `FileStore` keeps no such mark; a `SegmentedStore` brings its mark up
+at every open and every 8 MiB after that. Check
+[`truncated_on_open`](#waltruncated_on_open) after an open when that matters to you.
+Several records appended before the first sync of a log, and all cut short, are
+still refused, because the first does not end where the store ends.
+
 Cost: nothing on a log that opens clean. With damage, one pass over the bytes
 after it plus a checksum per offset with a plausible length. Candidates that fit
 a 64 KiB window are checksummed from it; longer ones are checked from prefix
