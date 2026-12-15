@@ -26,7 +26,8 @@ use crate::error::{Result, WalError};
 /// A held lock. Dropping it lets go.
 #[derive(Debug)]
 pub(crate) struct LogLock {
-    _file: File,
+    #[cfg_attr(not(wal_file_lock), allow(dead_code))]
+    file: File,
     #[cfg_attr(any(wal_file_lock, not(unix)), allow(dead_code))]
     path: PathBuf,
 }
@@ -37,7 +38,7 @@ impl LogLock {
     /// another.
     pub(crate) fn acquire(path: PathBuf) -> Result<Self> {
         let file = lock_file(&path)?;
-        Ok(LogLock { _file: file, path })
+        Ok(LogLock { file, path })
     }
 }
 
@@ -162,6 +163,17 @@ fn ps_finds(pid: u32) -> bool {
         .map_or(true, |status| status.success())
 }
 
+#[cfg(wal_file_lock)]
+impl Drop for LogLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // Closing the file is not enough: on Unix the lock stays while any
+        // copy of it is open, and a child process holds one from its fork to
+        // its exec. If this fails, the close that follows still lets go.
+        let _ = self.file.unlock();
+    }
+}
+
 #[cfg(all(not(wal_file_lock), unix))]
 impl Drop for LogLock {
     fn drop(&mut self) {
@@ -200,6 +212,19 @@ mod tests {
             Err(WalError::Locked { path: held }) => assert_eq!(held, path),
             other => panic!("expected Locked, got {other:?}"),
         }
+        drop(first);
+        let _again = LogLock::acquire(path).unwrap();
+    }
+
+    /// A child process that is being started holds a copy of every open file
+    /// for a moment, the lock's too. Dropping the lock lets go all the same.
+    #[cfg(wal_file_lock)]
+    #[test]
+    fn test_a_copy_of_the_file_does_not_keep_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir_lock_path(dir.path());
+        let first = LogLock::acquire(path.clone()).unwrap();
+        let _copy = first.file.try_clone().unwrap();
         drop(first);
         let _again = LogLock::acquire(path).unwrap();
     }

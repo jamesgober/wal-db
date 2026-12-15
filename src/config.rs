@@ -111,8 +111,14 @@ pub enum OpenPolicy {
     /// [`Wal::truncated_on_open`](crate::Wal::truncated_on_open) reports what
     /// was cut.
     ///
-    /// Several records appended before the first sync of a log, and all cut
-    /// short, are refused: the first does not end where the store ends.
+    /// Since 1.8.2 the same holds for several records appended before the first
+    /// sync of a log and all cut short: when the length fields lead from record
+    /// to record to the end of the store, and no intact record follows, all of
+    /// it is cut. So a log whose every record is damaged is cut too, under the
+    /// same condition about what the store knows. Two states that a power loss
+    /// can leave are still refused, because a damaged log can look the same: an
+    /// intact record behind the torn one, and a hole where the next record's
+    /// header should be with more bytes behind it.
     TruncateTail,
 
     /// Cut a damaged final record, but refuse to open if intact data follows the
@@ -141,15 +147,22 @@ pub enum OpenPolicy {
     /// appends are in flight together and the process stops before they all
     /// finish: concurrent appenders, or several appends before one sync with
     /// write-back persisting them out of order. None of those records was
-    /// acknowledged durable, but strict open refuses anyway. It is exact for a
+    /// acknowledged durable, but strict open refuses anyway. Group commit with
+    /// several writers is what usually leads there. A segmented log flushes
+    /// its files oldest first (since 1.8.2), which makes it rarer for a group
+    /// that fills more than one file and does not rule it out. It is exact for a
     /// log written one record at a time, each made durable
     /// ([`append_and_sync`](crate::Wal::append_and_sync), or `append` then
     /// `sync`) before the next is appended. Two rarer cases also refuse: a torn
     /// record whose payload itself contains a framed record, and random bytes
     /// matching a checksum by chance (about one in 2^32 per offset whose length
-    /// field is plausible). Every refusal fails closed: nothing is cut, and
-    /// reopening with [`TruncateTail`](OpenPolicy::TruncateTail) after
-    /// inspection cuts as before.
+    /// field is plausible). Every refusal fails closed: nothing is cut.
+    ///
+    /// To recover from such a refusal, first copy the log. Open the copy with
+    /// [`TruncateTail`](OpenPolicy::TruncateTail), which cuts from the damaged
+    /// record on, and compare what is left with what your program knows was
+    /// acknowledged. Replace the original only when nothing is missing: if the
+    /// damage was real, acknowledged records after it are cut as well.
     ///
     /// # Cost
     ///

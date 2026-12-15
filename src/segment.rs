@@ -364,6 +364,19 @@ impl SegmentedStore {
         self.segment_size
     }
 
+    /// Every segment written since its last flush, oldest first, whichever it
+    /// is: a record whose writer finished late may have landed in an older one.
+    fn unflushed(&self) -> Vec<(u64, Arc<Segment>)> {
+        let mut segments: Vec<_> = self
+            .read_map()
+            .iter()
+            .filter(|(_, segment)| segment.dirty.load(Ordering::Acquire))
+            .map(|(&index, segment)| (index, Arc::clone(segment)))
+            .collect();
+        segments.sort_unstable_by_key(|&(index, _)| index);
+        segments
+    }
+
     fn read_map(&self) -> RwLockReadGuard<'_, HashMap<u64, Arc<Segment>>> {
         self.segments.read().unwrap_or_else(PoisonError::into_inner)
     }
@@ -805,15 +818,9 @@ impl WalStore for SegmentedStore {
         flush_dir_if_dirty(&self.dir_dirty, &self.dir)?;
         flush_dir_if_dirty(&self.parent_dirty, &parent_dir(&self.dir))?;
 
-        // Every segment written since its last flush, whichever it is: a record
-        // whose writer finished late may have landed in an older one.
-        let dirty: Vec<Arc<Segment>> = self
-            .read_map()
-            .values()
-            .filter(|segment| segment.dirty.load(Ordering::Acquire))
-            .cloned()
-            .collect();
-        for segment in dirty {
+        // Oldest first: if the power goes in between, what is missing is at
+        // the end of the log, and not in front of records that did arrive.
+        for (_, segment) in self.unflushed() {
             if segment.dirty.swap(false, Ordering::AcqRel) {
                 if let Err(e) = durable_sync(&segment.file) {
                     segment.dirty.store(true, Ordering::Release);
@@ -1282,6 +1289,15 @@ mod tests {
         assert!(segment_dirty(&store, 0) && segment_dirty(&store, 1));
         store.sync().unwrap();
         assert!(!segment_dirty(&store, 0) && !segment_dirty(&store, 1));
+    }
+
+    #[test]
+    fn test_segments_are_flushed_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 64).unwrap();
+        store.write_at(0, &[1u8; 64 * 20]).unwrap();
+        let order: Vec<u64> = store.unflushed().iter().map(|&(index, _)| index).collect();
+        assert_eq!(order, (0..20).collect::<Vec<_>>());
     }
 
     /// A reopened log flushes every segment before recovery trusts it: a

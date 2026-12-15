@@ -1053,11 +1053,22 @@ When `Strict` refuses a log that was only torn: the check cannot tell damage fro
 a crash that left a later record complete behind an incomplete earlier one, which
 happens when several appends are in flight together (concurrent appenders, or
 several appends before one sync, with write-back persisting them out of order).
+Group commit with several writers is what usually leads there. A segmented log
+flushes its files oldest first (since 1.8.2), which makes it rarer for a group that
+fills more than one file and does not rule it out.
 It is exact for a log written one record at a time, each made durable before the
 next is appended. Two rarer cases also refuse: a torn record whose payload itself
 contains a framed record, and random bytes matching a checksum by chance (about
 one in 2^32 per offset whose length field is plausible). Every refusal fails
-closed; reopening with `TruncateTail` after inspection cuts as before.
+closed: nothing is cut.
+
+To recover from such a refusal:
+
+1. Copy the log, and leave the original alone.
+2. Open the copy with `TruncateTail`. It cuts from the damaged record on.
+3. Compare what is left with what your program knows was acknowledged. Replace the
+   original only when nothing is missing: if the damage was real, acknowledged
+   records after it are cut as well.
 
 Damage at the start of a log: when the first record is the one that does not
 verify, cutting would empty the log, so both policies refuse: what is there may be
@@ -1069,8 +1080,15 @@ unless the store knows it was on the disk (`WalStore::synced_to`), in which case
 is refused. A `FileStore` keeps no such mark; a `SegmentedStore` brings its mark up
 at every open and every 8 MiB after that. Check
 [`truncated_on_open`](#waltruncated_on_open) after an open when that matters to you.
-Several records appended before the first sync of a log, and all cut short, are
-still refused, because the first does not end where the store ends.
+
+Since 1.8.2 the same holds for several records appended before the first sync of a
+log and all cut short. When the length fields lead from record to record to the end
+of the store, and no intact record follows, all of it is cut. The cost: a log whose
+every record is damaged is cut too, unless the store knows the first was on the
+disk. Two states that a power loss can leave are still refused, because a damaged
+log can look the same: an intact record behind the torn one, and a hole where the
+next record's header should be with more bytes behind it. Nothing in them was
+synced. A length over the limit is refused too.
 
 Cost: nothing on a log that opens clean. With damage, one pass over the bytes
 after it plus a checksum per offset with a plausible length. Candidates that fit
