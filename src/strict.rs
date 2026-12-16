@@ -104,6 +104,60 @@ pub(crate) fn classify<S: WalStore>(
     Ok(Tail::Torn)
 }
 
+/// Whether everything from `head` to `end` is a group of appends that a power
+/// loss cut short before their first sync. The frame at `head` is whole in
+/// length and fails its checksum.
+///
+/// It is one when the length fields lead from frame to frame to the end of the
+/// store, or to a frame that runs past it, or to zeros that were never written,
+/// and no intact record follows. A frame the store knows was on the disk is
+/// damage, not a write cut short, and so is a length above `max_record_size`.
+pub(crate) fn torn_group<S: WalStore>(
+    store: &S,
+    max_record_size: u32,
+    head: u64,
+    end: u64,
+) -> Result<bool> {
+    let mut at = head;
+    while end.saturating_sub(at) >= HEADER_LEN as u64 {
+        let mut header = [0u8; HEADER_LEN];
+        if store.read_at(at, &mut header)? < HEADER_LEN {
+            return Ok(false);
+        }
+        if header == [0u8; HEADER_LEN] {
+            if !only_zeros(store, at, end)? {
+                return Ok(false);
+            }
+            break;
+        }
+        let len = record::parse_header(&header).len;
+        if len > max_record_size {
+            return Ok(false);
+        }
+        let next = at.saturating_add(HEADER_LEN as u64 + u64::from(len));
+        if at == head && next <= store.synced_to()? {
+            return Ok(false);
+        }
+        at = next;
+    }
+    Ok(classify(store, max_record_size, head, end)? == Tail::Torn)
+}
+
+/// Whether the store holds nothing but zeros in `from..end`.
+fn only_zeros<S: WalStore>(store: &S, from: u64, end: u64) -> Result<bool> {
+    let mut chunk = vec![0u8; MARK_INTERVAL as usize];
+    let mut at = from;
+    while at < end {
+        let len = (end - at).min(MARK_INTERVAL) as usize;
+        let buf = &mut chunk[..len];
+        if store.read_at(at, buf)? < len || buf.iter().any(|&b| b != 0) {
+            return Ok(false);
+        }
+        at += len as u64;
+    }
+    Ok(true)
+}
+
 /// Check whether the record at `at` was rejected only for its length: a full
 /// header whose length is above `max_record_size`, the whole payload present,
 /// and a matching checksum.

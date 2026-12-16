@@ -1066,13 +1066,18 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
                 "an intact record is longer than max_record_size",
             ));
         }
-        // Nothing at the head verifies, and what is there is not a write cut
-        // short: a frame that does not check with more behind it, or one the
-        // store knows was on the disk, or a length past the limit. This is
-        // not a log, or one damaged from its first record.
-        // Cutting would empty it, so refuse under every policy (after the
-        // strict checks below, which say more when they apply).
-        let refuse_at_head = offset == head && stop != Stop::Torn;
+        // Nothing at the head verifies, and what is there is neither a write
+        // cut short nor several of them: an intact record or no record at all
+        // behind it, or a frame the store knows was on the disk, or a length
+        // past the limit. This is not a log, or one damaged from its first
+        // record. Cutting would empty it, so refuse under every policy (after
+        // the strict checks below, which say more when they apply).
+        let refuse_at_head = offset == head
+            && match stop {
+                Stop::Torn => false,
+                Stop::Oversized => true,
+                Stop::Damaged => !strict::torn_group(store, max_record_size, head, physical)?,
+            };
         let not_a_log = || {
             WalError::corruption(
                 offset,

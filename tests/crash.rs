@@ -262,3 +262,58 @@ fn test_a_torn_record_is_cut_wherever_it_is() {
         torn_records(|path| Wal::open_segmented_with(path, 4_096, config));
     }
 }
+
+/// Three long records and one sync, twice. Once the first group is synced the
+/// log opens after every power cut, and every synced record is there. Before
+/// that the open may still refuse: a whole record behind a torn one, or a hole
+/// where a header should be, also looks like a damaged log. Then nothing was
+/// synced, so nothing is lost.
+#[test]
+fn test_a_power_cut_in_a_group_costs_no_synced_record() {
+    torn_groups(|path| Wal::open(path));
+    torn_groups(|path| Wal::open_segmented(path, 1_000));
+    torn_groups(|path| Wal::open_segmented(path, 8_192));
+}
+
+fn torn_groups<S: wal_db::WalStore>(open: impl Fn(&Path) -> Result<Wal<S>, WalError>) {
+    let report = outage()
+        .budget(outage::Budget::new(1 << 10, 1 << 16))
+        .recovery(outage::Budget::new(4, 1 << 10))
+        .run(
+            |root: &Path, acks| {
+                let wal = open(&root.join("log"))?;
+                wal.sync()?;
+                acks.push(0);
+                for group in 0..2 {
+                    for i in 0..3 {
+                        let _ = wal.append(&long_record(group * 3 + i))?;
+                    }
+                    wal.sync()?;
+                    acks.push((group + 1) * 3);
+                }
+                Ok::<(), WalError>(())
+            },
+            |root: &Path, acked: &[usize]| {
+                let synced = acked.last().copied().unwrap_or(0);
+                let wal = match open(&root.join("log")) {
+                    Ok(wal) => wal,
+                    Err(WalError::Corruption { offset: 0, .. }) if synced == 0 => return Ok(()),
+                    Err(e) => return Err(e.to_string()),
+                };
+                let mut found = 0;
+                for entry in wal.iter().map_err(|e| e.to_string())? {
+                    let entry = entry.map_err(|e| format!("a damaged record: {e}"))?;
+                    if entry.data() != long_record(found) {
+                        return Err(format!("record {found} is not what was written"));
+                    }
+                    found += 1;
+                }
+                if found < synced {
+                    return Err(format!("{synced} records synced, {found} found"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(report.states_checked > 0);
+}

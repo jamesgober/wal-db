@@ -18,6 +18,46 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.8.2] - 2026-12-16
+
+One more state a power loss can leave at the start of a log now opens, and the
+docs say how to recover from a strict refusal. Nothing on disk changes and no
+API moved.
+
+### Changed
+
+- `OpenPolicy::Strict`: the docs say that group commit with several writers is
+  what usually leads to a refusal of a log that was only torn, and give the
+  steps to recover: copy the log, open the copy with `TruncateTail`, compare
+  before replacing anything.
+- A sync of a segmented log flushes the segments it has to oldest first. The
+  order was not fixed before, so a power loss in the middle of a sync could
+  leave a later record on the disk and not an earlier one, which a strict open
+  refuses. That happened on ext4 and XFS under a simulated power cut, with
+  groups of eight records over 16 KiB segments; with the new order the same
+  runs pass. It makes the refusal rarer and does not rule it out: the operating
+  system can still write files back by itself in any order.
+
+### Fixed
+
+- **A power loss during the first group of appends could make the log refuse to
+  open** when none of the records had reached the disk whole. 1.8.1 fixed this
+  for one record; this covers several before the first sync. They are cut when
+  their lengths lead from one to the next up to the end of the store and no
+  intact record follows. The cost: a log whose every record is damaged is cut
+  too, unless the store knows the first one was on the disk. Two states are
+  still refused, because a damaged log can look the same: an intact record
+  behind the torn one, and a hole where the next record's header should be with
+  more bytes behind it. Found on the simulated disk of the `outage` kit, not on
+  a real one.
+- **Unix: a log opened with `WalConfig::with_lock` could stay locked for a
+  moment after it was dropped,** when another thread was starting a child
+  process. The child holds a copy of the lock file until it runs its program,
+  and an open in that moment returned `WalError::Locked`. Dropping the log now
+  lets go of the lock itself. Present since 1.8.0, with Rust 1.89 or later.
+
+---
+
 ## [1.8.1] - 2026-12-15
 
 One fix to what an open refuses. Nothing on disk changes and no API moved.
@@ -1017,7 +1057,9 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/jamesgober/wal-db/compare/v1.8.1...v1.8.2
+[1.8.1]: https://github.com/jamesgober/wal-db/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/jamesgober/wal-db/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/jamesgober/wal-db/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/jamesgober/wal-db/compare/v1.6.1...v1.6.2
