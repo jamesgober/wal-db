@@ -2,8 +2,10 @@
 //! sync, against the same log without it and against wal-db 1.8.2.
 //!
 //! Latencies of single commits, so the tail is printed too. The three logs
-//! take turns in one directory, so that a slow spell of the disk hits them
-//! all:
+//! take turns, forwards and backwards, so that a slow spell of the disk hits
+//! them all and none always runs after the same one. `rounds` is the lowest
+//! and the highest median of a round: two logs whose ranges overlap are not
+//! told apart by this.
 //!
 //! - `one`: one thread, one record per sync.
 //! - `batch`: one thread, 16 records per sync.
@@ -11,7 +13,7 @@
 //!
 //! ```text
 //! cargo bench --bench commit_mark            # 10 rounds
-//! WAL_ROUNDS=40 cargo bench --bench commit_mark
+//! WAL_ROUNDS=40 WAL_SHAPE=threads cargo bench --bench commit_mark
 //! ```
 
 use std::path::Path;
@@ -92,24 +94,37 @@ fn main() {
         .unwrap_or(10);
     println!("{rounds} rounds, 256-byte records, microseconds per commit");
     println!(
-        "{:<9}{:<16}{:>9}{:>9}{:>9}{:>9}{:>9}",
-        "shape", "log", "median", "p90", "p99", "mean", "commits"
+        "{:<9}{:<16}{:>9}{:>9}{:>9}{:>9}{:>9}{:>14}",
+        "shape", "log", "median", "p90", "p99", "mean", "commits", "rounds"
     );
+    let only = std::env::var("WAL_SHAPE").ok();
     for (shape, name) in Shape::ALL {
+        if only.as_deref().is_some_and(|only| only != name) {
+            continue;
+        }
+        let mut medians: [Vec<u128>; 3] = Default::default();
         let mut times: [Vec<Duration>; 3] = Default::default();
         for round in 0..rounds {
             for turn in 0..LOGS.len() {
+                let turn = if round % 2 == 0 { turn } else { 2 - turn };
                 let log = (round + turn) % LOGS.len();
                 let dir = tempfile::tempdir().expect("temp dir");
-                run(log, dir.path(), shape, &mut times[log]);
+                let mut one = Vec::new();
+                run(log, dir.path(), shape, &mut one);
+                one.sort_unstable();
+                medians[log].push(one[one.len() / 2].as_micros());
+                times[log].extend(one);
             }
         }
-        for (log, times) in LOGS.iter().zip(&mut times) {
+        for ((log, times), medians) in LOGS.iter().zip(&mut times).zip(&medians) {
+            let low = medians.iter().min().expect("a round");
+            let high = medians.iter().max().expect("a round");
+            let spread = format!("{low}-{high}");
             times.sort_unstable();
             let at = |part: f64| times[((times.len() - 1) as f64 * part) as usize].as_micros();
             let mean = times.iter().sum::<Duration>().as_micros() / times.len() as u128;
             println!(
-                "{name:<9}{log:<16}{:>9}{:>9}{:>9}{mean:>9}{:>9}",
+                "{name:<9}{log:<16}{:>9}{:>9}{:>9}{mean:>9}{:>9}{spread:>14}",
                 at(0.5),
                 at(0.9),
                 at(0.99),

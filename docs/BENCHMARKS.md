@@ -88,6 +88,31 @@ load from other work, so read the figures as approximate. Medians.
   at the low end. A smaller `max_record_size` shrinks the number of plausible
   offsets.
 
+## The mark at every sync — 1.9.0
+
+`cargo bench --bench commit_mark`: what a commit costs under
+`OpenPolicy::CutUnsynced`, which writes and flushes a small mark after each flush of
+the log. 256-byte records, 16 MiB segments, microseconds per commit.
+
+A GitHub Windows runner, 40 rounds:
+
+| Commits | Log | Median | p90 | p99 |
+|---------|-----|-------:|----:|----:|
+| One thread, 1 record per sync | 1.8.2, `Strict` | 2,490 | 3,101 | 5,578 |
+| | `Strict` | 2,498 | 3,134 | 6,384 |
+| | `CutUnsynced` | 5,036 | 6,212 | 10,185 |
+| One thread, 16 records per sync | 1.8.2, `Strict` | 2,693 | 3,857 | 6,590 |
+| | `Strict` | 2,691 | 3,815 | 7,276 |
+| | `CutUnsynced` | 5,337 | 6,784 | 11,647 |
+| 8 threads, 1 record per sync | 1.8.2, `Strict` | 5,550 | 9,332 | 14,664 |
+| | `Strict` | 5,362 | 9,036 | 13,824 |
+| | `CutUnsynced` | 11,675 | 14,185 | 26,682 |
+
+- With the policy a commit takes about twice as long: two flushes instead of one.
+  More records per sync spread that cost.
+- Without it nothing changes. The `Strict` rows differ from 1.8.2 by less than 1.8.2
+  differs from itself when it takes both places in the bench.
+
 ## Head-to-head — `cargo bench --bench compare`
 
 Eight threads each commit 16 records *durably* (every commit on stable storage),
