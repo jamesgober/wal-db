@@ -18,7 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
-## [1.9.0] - 2026-12-17
+## [1.9.0] - 2026-12-16
 
 A power loss in the middle of a group commit no longer has to stop the log from
 opening, and a sync after a failed truncation no longer says a record is safe
