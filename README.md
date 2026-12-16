@@ -83,7 +83,7 @@ When `sync` returns an error the records are not durable, and the handle stops a
 
 ```toml
 [dependencies]
-wal-db = "1.8"
+wal-db = "1.9"
 ```
 
 <br>
@@ -161,6 +161,24 @@ match Wal::open_with(&path, config) {
 Strict open is exact for a log written one record at a time, each made durable before the next is appended. With several appends in flight at a crash, a later record can survive behind an incomplete earlier one; strict open cannot tell that from damage and refuses. See the [`OpenPolicy` reference](./docs/API.md#openpolicy) for the detail and the cost.
 
 <br>
+
+### Opening past a torn group
+
+A power loss in the middle of a group commit can keep a later record of the group and lose an earlier one. `Strict` refuses such a log, because real damage looks the same. `OpenPolicy::CutUnsynced` (since 1.9, for segmented logs) tells them apart: every sync also writes down how far the log is synced, so the open cuts what no sync had covered and refuses damage to anything that was acknowledged.
+
+```rust
+use wal_db::{OpenPolicy, Wal, WalConfig};
+
+# fn main() -> Result<(), wal_db::WalError> {
+# let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+let config = WalConfig::new().with_open_policy(OpenPolicy::CutUnsynced);
+let wal = Wal::open_segmented_with(dir.path(), 16 * 1024 * 1024, config)?;
+let _ = wal.append_and_sync(b"acknowledged")?;
+# Ok(())
+# }
+```
+
+It costs one more small write and flush per sync; [the numbers](./docs/BENCHMARKS.md#the-mark-at-every-sync) show how much. Before you turn it on, read [what it does with older versions](./docs/API.md#cutunsynced): 1.6 to 1.8 can open the log afterwards, anything older must not.
 
 ## Configuration
 
@@ -265,7 +283,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.8", features = ["pack-io-2"] }
+wal-db = { version = "1.9", features = ["pack-io-2"] }
 ```
 
 ```rust
@@ -397,12 +415,13 @@ cargo test --test torn_write                    # torn-write recovery property t
 cargo test --test durability                    # durability across a real process restart
 cargo test --test segmented                     # segment rotation and spanning records
 RUSTFLAGS="--cfg loom" cargo test --test loom_wal  # model-checked concurrency
-RUSTFLAGS="--cfg outage" cargo test --test crash   # power cuts at every point
+RUSTFLAGS="--cfg outage" cargo test --test crash --test crash_cut_unsynced  # power cuts at every point
 cargo +nightly fuzz run recover                 # fuzz the recovery path
 cargo bench --bench wal_bench                    # append and commit throughput
+cargo bench --bench commit_mark                  # commit latency with the mark at every sync
 ```
 
-The `outage` run builds the stores over the [`outage`](https://crates.io/crates/outage) crash-test kit's simulated disk and opens the log on every state a power cut could leave at every point of a workload, on a single file and on a segmented log: every synced record survives, and nothing before the tail is damaged. Adding `--cfg windows_path` on a Unix host runs the Windows code path (no directory flush) there. A crate built on wal-db that crash-tests its own store with the same kit gets wal-db's files on the simulated disk too, by building with the same cfg.
+The `outage` run builds the stores over the [`outage`](https://crates.io/crates/outage) crash-test kit's simulated disk and opens the log on every state a power cut could leave at every point of a workload, on a single file and on a segmented log: every synced record survives, and nothing before the tail is damaged. Adding `--cfg windows_path` on a Unix host runs the Windows code path (no directory flush) there. CI also runs `crash_cut_unsynced` on a real ext4 and XFS, with published versions from 1.6 on writing to the log in between. A crate built on wal-db that crash-tests its own store with the same kit gets wal-db's files on the simulated disk too, by building with the same cfg.
 
 The `loom` run model-checks the lock-free append and the group-commit handshake: it explores every meaningful thread interleaving and asserts no overlapping records, no reorder, and at most one fsync per syncer. The `fuzz` run feeds arbitrary bytes to the recovery path and proves it never panics or over-allocates.
 

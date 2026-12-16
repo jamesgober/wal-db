@@ -12,7 +12,7 @@ use crate::{
     error::{Result, WalError},
     lsn::Lsn,
     record::{self, HEADER_LEN},
-    store::{FileStore, WalStore},
+    store::{FileStore, SyncedMark, WalStore},
     strict::{self, Tail},
     sync::AtomicU64,
 };
@@ -295,14 +295,15 @@ impl<S: WalStore> Wal<S> {
     pub fn with_store_and_config(store: S, config: WalConfig) -> Result<Self> {
         let head = store.head()?;
         let recovered = recover(&store, &config, head)?;
-        settle(&store, head, recovered.end)?;
+        let exact = config.open_policy() == OpenPolicy::CutUnsynced;
+        settle(&store, head, recovered.end, exact)?;
         Ok(Wal {
             tail: CacheAligned(AtomicU64::new(recovered.end)),
             store,
             max_record_size: config.max_record_size(),
             recovery_policy: config.recovery_policy(),
             head: AtomicU64::new(head),
-            commit: Commit::opened(recovered.end, recovered.last),
+            commit: Commit::opened(recovered.end, recovered.last).marking_exactly(exact),
             truncated_on_open: recovered.cut,
             _lock: None,
         })
@@ -313,7 +314,8 @@ impl<S: WalStore> Wal<S> {
     /// Zero when the log opened clean. Otherwise the open scan stopped at an
     /// incomplete or damaged record and cut it and everything after it, as the
     /// configured [`OpenPolicy`] allowed. Under
-    /// [`OpenPolicy::Strict`] a non-zero value is only ever a torn tail. Under
+    /// [`OpenPolicy::Strict`] a non-zero value is only ever a torn tail, and
+    /// under [`OpenPolicy::CutUnsynced`] appends that no sync had covered. Under
     /// the default [`OpenPolicy::TruncateTail`] it can also include intact
     /// records that followed damage in the middle of the log; a consumer that
     /// knows how much it last made durable can compare.
@@ -1054,11 +1056,35 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
         last = Some(start);
     }
 
+    // Below its mark the log was on the disk. Damage there is not a write cut
+    // short, and neither is a log that ends there: acknowledged records may be
+    // gone, so refuse both. Past an exact mark nothing was acknowledged, so
+    // whatever the scan stopped at can go, with everything behind it. Without
+    // an exact mark the log is taken as under `Strict`.
+    let mut past_the_mark = false;
+    if config.open_policy() == OpenPolicy::CutUnsynced {
+        let mark = store.synced_mark()?;
+        if let SyncedMark::AtLeast(synced) | SyncedMark::Exact(synced) = mark {
+            if offset < synced {
+                return Err(WalError::corruption(
+                    offset,
+                    if offset < physical {
+                        "a record that had reached the disk is damaged"
+                    } else {
+                        "the log ends before records that had reached the disk"
+                    },
+                ));
+            }
+        }
+        past_the_mark = matches!(mark, SyncedMark::Exact(_));
+    }
+    let strict = config.open_policy() != OpenPolicy::TruncateTail;
+
     if offset < physical {
         // An intact record longer than `max_record_size` (a log written with
         // a higher limit) is never cut as if it were damage.
         if stop == Stop::Oversized
-            && config.open_policy() != OpenPolicy::Strict
+            && (!strict || past_the_mark)
             && strict::classify(store, max_record_size, offset, physical)? == Tail::Oversized
         {
             return Err(WalError::corruption(
@@ -1084,10 +1110,10 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
                 "nothing at the start of the log verifies: not a log, or one damaged from its first record",
             )
         };
-        if refuse_at_head && config.open_policy() != OpenPolicy::Strict {
+        if refuse_at_head && !strict {
             return Err(not_a_log());
         }
-        if config.open_policy() == OpenPolicy::Strict {
+        if strict && !past_the_mark {
             match strict::classify(store, max_record_size, offset, physical)? {
                 Tail::Torn => {}
                 Tail::IntactAfter => {
@@ -1133,7 +1159,11 @@ fn recover<S: WalStore>(store: &S, config: &WalConfig, head: u64) -> Result<Reco
 /// ([`WalStore::synced_to`]) is written again, as it was read, and then
 /// flushed. Either the bytes reach the disk, or the flush fails and so does
 /// the open.
-fn settle<S: WalStore>(store: &S, head: u64, end: u64) -> Result<()> {
+///
+/// With `exact` the mark is written whatever the store believes it holds, and
+/// its name is flushed, before anything can be appended past it: a log cut
+/// short in its very first group has a mark to be cut by.
+fn settle<S: WalStore>(store: &S, head: u64, end: u64, exact: bool) -> Result<()> {
     let from = store.synced_to()?.max(head);
     if from < end {
         write_again(store, from, end)?;
@@ -1141,6 +1171,10 @@ fn settle<S: WalStore>(store: &S, head: u64, end: u64) -> Result<()> {
     }
     // Everything up to `end` is durable now. This also brings down a mark
     // left above the end of the log.
+    if exact {
+        store.mark_synced_exactly(end)?;
+        return store.sync();
+    }
     store.mark_synced(end)
 }
 

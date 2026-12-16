@@ -93,10 +93,10 @@ iterator-based and stops at the first torn or corrupt record.
 
 ```toml
 [dependencies]
-wal-db = "1.7"
+wal-db = "1.9"
 
 # Typed records via pack-io:
-wal-db = { version = "1.7", features = ["pack-io"] }
+wal-db = { version = "1.9", features = ["pack-io"] }
 ```
 
 The default feature set is empty; the crate is standard-library only.
@@ -1029,6 +1029,7 @@ Source: `src/config.rs` (since 1.1)
 pub enum OpenPolicy {
     TruncateTail,
     Strict,
+    CutUnsynced, // since 1.9
 }
 ```
 
@@ -1043,6 +1044,7 @@ acknowledged; cutting them loses committed data.
 |---------|-----------|
 | `TruncateTail` (default) | Cut everything from the first damaged record to the end, then open. The 1.0 behaviour. Mid-log damage is cut together with every intact record after it. |
 | `Strict` | Cut a damaged final record, but refuse to open if intact data follows the damage: open returns [`WalError::Corruption`](#walerror) at the damaged record's offset and the store is not modified. Also refuses when the store cannot read back bytes it reports holding (a missing segment file, or segments below a head marker that was lost), and when the record the scan stopped at is intact but longer than `max_record_size` (a log written with a larger limit). |
+| `CutUnsynced` (since 1.9) | Cut damage only where nothing was acknowledged, and refuse it anywhere else. For a segmented log. Every sync also writes and flushes a small mark. See [below](#cutunsynced). |
 
 How `Strict` decides: every byte offset after the damage is tried as the start of
 a record (a full header, a length within `max_record_size`, the whole payload
@@ -1096,6 +1098,57 @@ a 64 KiB window are checksummed from it; longer ones are checked from prefix
 checksums kept every 4 KiB, so a candidate's cost does not grow with its length.
 Memory: the window plus 4 bytes per 4 KiB scanned. Measured numbers are in
 [`docs/BENCHMARKS.md`](./BENCHMARKS.md).
+
+#### `CutUnsynced`
+
+`Strict` refuses a log when a power loss tears a group of appends and keeps a later
+record of it whole, because it cannot tell that from real damage. `CutUnsynced` can:
+the log writes down how far it is synced at every sync, before that sync returns, so
+the next open knows where the acknowledged records end.
+
+| Where the log is damaged | What the open does |
+|--------------------------|--------------------|
+| At or past the mark: appends no sync had covered | Cuts the damage and everything after it, and opens |
+| Below the mark | `WalError::Corruption` at the damaged record, nothing changed. Also when it is the last record, which `Strict` cuts |
+| The log ends below the mark | `WalError::Corruption` where it ends, nothing changed |
+
+Choosing the policy is the whole setting. It decides how the log opens and turns on
+the mark at every sync. A sync whose mark cannot be written or flushed fails, and the
+handle stops, as for a failed flush of the records.
+
+**The log opens as under `Strict`** whenever the mark does not prove where the
+acknowledged records end:
+
+- at the first open after another policy or a wal-db from 1.6 to 1.8 wrote to the
+  log; that open sets its own mark
+- when there is no mark, or it does not verify
+- when the store keeps none: a single file, or a custom store without
+  [`synced_mark`](#walstore)
+
+What is still possible, and no fault in the log:
+
+- A power loss that tears the mark itself while another thread's append is torn too
+  can be refused. The mark is 24 bytes in one sector, so that takes a disk that tears
+  inside a sector, and a thread that appends while another one syncs.
+- If both the mark and the last acknowledged record are damaged, that record is cut,
+  as under `Strict`.
+- 1.6 to 1.8 went on after a failed write of their own mark. If such a build then cut
+  the log with `truncate_after` and nothing opened it since, its mark can lie above
+  the end of the log, and the first open under this policy refuses it. A power loss
+  alone does not do that. Open the log once under `Strict`, which sets the mark
+  right.
+
+**Going back to an older wal-db.** 1.6 to 1.8 open the log as they always did. The
+first such open writes the whole log to disk again, once. Their mark then says
+nothing about the records before it, so for that one open a damaged only record is
+cut where 1.8 might have refused it. **Never open such a log with a wal-db older than
+1.6**: it ignores the mark, and a later open under this policy could cut records it
+had acknowledged. When you copy the files of a log in use, copy `synced` last.
+
+The cost is one more write of 24 bytes and one more flush, of a small file, for each
+flush of the log. Syncs that share a flush share this one. Nothing per append, and
+nothing under the other policies. Numbers are in
+[`docs/BENCHMARKS.md`](./BENCHMARKS.md#the-mark-at-every-sync).
 
 ```rust
 use wal_db::{OpenPolicy, Wal, WalConfig, WalError};
@@ -1199,7 +1252,12 @@ pub trait WalStore: Send + Sync {
     fn truncate_before(&self, offset: u64) -> Result<u64> { /* defaults to a no-op */ }
     fn synced_to(&self) -> Result<u64> { /* defaults to len() */ }     // since 1.6
     fn mark_synced(&self, offset: u64) -> Result<()> { /* defaults to a no-op */ } // since 1.6
+    fn synced_mark(&self) -> Result<SyncedMark> { /* defaults to None */ }          // since 1.9
+    fn mark_synced_exactly(&self, offset: u64) -> Result<()> { /* defaults to mark_synced */ } // since 1.9
 }
+
+#[non_exhaustive]
+pub enum SyncedMark { None, AtLeast(u64), Exact(u64) } // since 1.9
 ```
 
 The two `head` / `truncate_before` methods have defaults, so existing backends
@@ -1224,6 +1282,17 @@ now durable: once after the flush at open, and then each time another 8 MiB has
 been synced. A store that keeps the mark must keep it true. It may fall behind,
 which only costs the next open more writes, but it must never say more than is
 on the disk, so it lowers the mark, durably, before `truncate` cuts below it.
+
+`synced_mark` and `mark_synced_exactly` (since 1.9) serve
+[`OpenPolicy::CutUnsynced`](#cutunsynced) and are not called under the other
+policies. `mark_synced_exactly` says that everything below the offset is durable
+*and that no record at or past it was acknowledged*. The log calls it at open before
+the first append, and after the flush of every sync before that sync returns; an
+error fails the sync. The mark must be on stable storage when it returns.
+`synced_mark` returns the mark the store was opened with: `Exact` only if
+`mark_synced_exactly` wrote it and nothing but an exact mark has replaced it since,
+`AtLeast` for one `mark_synced` left. `truncate` lowers an exact mark and leaves it
+exact. With the defaults a store has no exact mark and opens as under `Strict`.
 
 A byte-addressable, append-only store with an explicit durability barrier. The
 log frames records and hands out byte offsets; a `WalStore` just holds the bytes.

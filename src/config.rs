@@ -173,6 +173,79 @@ pub enum OpenPolicy {
     /// prefix checksums kept every 4 KiB, so its cost does not grow with its
     /// length. Memory: the window, plus 4 bytes per 4 KiB scanned.
     Strict,
+
+    /// Cut damage only where nothing was acknowledged, and refuse it anywhere
+    /// else. For a segmented log. Since 1.9.
+    ///
+    /// [`Strict`](OpenPolicy::Strict) refuses a log when a power loss tears a
+    /// group of appends and keeps a later record of it whole, because it
+    /// cannot tell that from real damage. This policy can. The log writes down
+    /// how far it is synced at **every** sync, before that sync returns, so
+    /// the next open knows where the acknowledged records end:
+    ///
+    /// - Damage at or past that mark belongs to appends no sync had covered.
+    ///   It is cut, with everything after it, and the log opens.
+    /// - Damage below the mark, or a log that ends below it, means a record
+    ///   that had reached the disk is gone. The open fails with
+    ///   [`WalError::Corruption`](crate::WalError::Corruption) and nothing is
+    ///   changed. That includes a damaged last record, which `Strict` cuts.
+    ///
+    /// Choosing the policy is the whole setting: it decides how the log opens
+    /// and turns on the mark at every sync. If the mark cannot be written or
+    /// flushed, the sync fails and the handle stops, as for a failed flush of
+    /// the records.
+    ///
+    /// # When it opens the log as `Strict` does
+    ///
+    /// Whenever the mark does not prove where the acknowledged records end:
+    ///
+    /// - The first open after another policy or an older wal-db wrote to the
+    ///   log. Every build from 1.6 on leaves a trace that says so. The open
+    ///   then sets its own mark, and the one after it has the full answer.
+    /// - There is no mark, or it does not verify.
+    /// - The store keeps none: a single file, or a custom
+    ///   [`WalStore`](crate::WalStore) without
+    ///   [`synced_mark`](crate::WalStore::synced_mark).
+    ///
+    /// So these are still possible, and none of them is a fault in the log:
+    ///
+    /// - A power loss that tears the mark itself, while another thread's
+    ///   append is torn too, can be refused. The mark is 24 bytes in one
+    ///   sector, so it takes a disk that tears inside a sector, and a thread
+    ///   that appends while another one syncs.
+    /// - If the mark and the last acknowledged record are both damaged, that
+    ///   record is cut, as under `Strict`.
+    ///
+    /// # Going back to an older wal-db
+    ///
+    /// 1.6 to 1.8 open the log as they always did. The first such open writes
+    /// the whole log to disk again, once, because the mark tells them nothing;
+    /// for the same reason it cuts a log whose only record is damaged, where
+    /// it might have refused it. **Never open such a log with a wal-db older
+    /// than 1.6.** It ignores the mark, so a later open under this policy
+    /// could cut records the older build had acknowledged.
+    ///
+    /// When you copy the files of a log that is in use, copy `synced` last.
+    /// Copied first, it lies behind the records copied after it.
+    ///
+    /// # Cost
+    ///
+    /// One more write of 24 bytes and one more flush, of a small file, for
+    /// each flush of the log. Syncs that share a flush share this one too.
+    /// Nothing per append, and nothing at all under the other policies.
+    /// `docs/BENCHMARKS.md` has the numbers.
+    ///
+    /// ```
+    /// use wal_db::{OpenPolicy, Wal, WalConfig};
+    /// # fn main() -> Result<(), wal_db::WalError> {
+    /// # let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+    /// let config = WalConfig::new().with_open_policy(OpenPolicy::CutUnsynced);
+    /// let wal = Wal::open_segmented_with(dir.path(), 16 * 1024 * 1024, config)?;
+    /// let _ = wal.append_and_sync(b"acknowledged")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    CutUnsynced,
 }
 
 /// Tunable parameters for a [`Wal`](crate::Wal).
@@ -276,7 +349,10 @@ impl WalConfig {
     ///
     /// Defaults to [`OpenPolicy::TruncateTail`]. Use [`OpenPolicy::Strict`]
     /// when a damaged record in the middle of the log must stop the open
-    /// instead of cutting the intact records after it.
+    /// instead of cutting the intact records after it, and
+    /// [`OpenPolicy::CutUnsynced`] when, besides that, a group of appends torn
+    /// by a power loss must not stop it. That one also makes every sync write
+    /// and flush a mark.
     ///
     /// ```
     /// use wal_db::{OpenPolicy, WalConfig};

@@ -168,6 +168,55 @@ pub trait WalStore: Send + Sync {
     fn mark_synced(&self, _offset: u64) -> Result<()> {
         Ok(())
     }
+
+    /// The mark this store was opened with, and what it can be trusted for.
+    ///
+    /// Read once, by an open under
+    /// [`OpenPolicy::CutUnsynced`](crate::OpenPolicy::CutUnsynced), which
+    /// cuts damage past an [exact](SyncedMark::Exact) mark and treats the log
+    /// as [`Strict`](crate::OpenPolicy::Strict) does without one. The default
+    /// is [`SyncedMark::None`], so a store that keeps no exact mark loses
+    /// nothing by it. Since 1.9.
+    ///
+    /// # Errors
+    ///
+    /// Any error reading the mark.
+    fn synced_mark(&self) -> Result<SyncedMark> {
+        Ok(SyncedMark::None)
+    }
+
+    /// Record that every byte below `offset` is on stable storage and that
+    /// no record at or past it has been acknowledged.
+    ///
+    /// Under [`OpenPolicy::CutUnsynced`](crate::OpenPolicy::CutUnsynced) the
+    /// log calls this in place of [`mark_synced`](WalStore::mark_synced): at
+    /// open, before the first append, and after the flush of every sync,
+    /// before that sync returns. An error fails the sync. The mark must be
+    /// on stable storage when the call returns, and the store must tell it
+    /// apart from one `mark_synced` left. The default calls `mark_synced`.
+    /// Since 1.9.
+    ///
+    /// # Errors
+    ///
+    /// Any error writing or flushing the mark.
+    fn mark_synced_exactly(&self, offset: u64) -> Result<()> {
+        self.mark_synced(offset)
+    }
+}
+
+/// How far a store's bytes are known to be on stable storage when it is
+/// opened, from [`WalStore::synced_mark`]. Since 1.9.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SyncedMark {
+    /// No mark, or one that does not verify.
+    None,
+    /// Every byte below the offset is on stable storage. Acknowledged records
+    /// may lie past it: the mark is not moved at every sync.
+    AtLeast(u64),
+    /// Every byte below the offset is on stable storage, and no record at or
+    /// past it was acknowledged.
+    Exact(u64),
 }
 
 /// A file-backed [`WalStore`]: the default storage for [`Wal::open`](crate::Wal::open).

@@ -300,6 +300,47 @@ the mark with one leaves it too high until the next open by 1.6 or later. Do not
 go back to an older version for writing and then forward again without that in
 mind. A single-file log has no mark and is written again in full at every open.
 
+### The exact mark (since 1.9, opt-in)
+
+A log opened with `OpenPolicy::CutUnsynced` moves the mark at every sync, before
+that sync returns, and writes it as 24 bytes at the start of the `synced` file:
+
+```text
+        +--------------------+--------------------+--------------------+--------------------+
+ field  | 1                  | crc32c of it       | offset             | crc32c of it       |
+ type   | u64 (LE)           | u32 (LE)           | u64 (LE)           | u32 (LE)           |
+ offset | +0                 | +8                 | +12                | +20                |
+        +--------------------+--------------------+--------------------+--------------------+
+```
+
+It says that every byte below `offset` is on stable storage **and that no record
+at or past it was acknowledged**. The 24 bytes are written as one piece and flushed.
+If either checksum does not match, there is no mark. The rest of the file is zeros,
+up to 4096 bytes, and carries nothing: it is there because a flush of a very small
+file takes about twice as long on NTFS. Nothing else on disk changes: records, segments and the other files are
+byte for byte what they are under the other policies, and so is `synced` itself
+unless this policy wrote it.
+
+The first 12 bytes are a mark of 1 to a build from 1.6 to 1.8, which reads no
+further. That is true, and it is never where a log ends, since the shortest
+record takes 8 bytes. So such a build finds its mark out of date at every open
+and writes the end of the log over the first 12 bytes, flushed, before it appends
+anything. The second 12 bytes then mean nothing: a first mark other than 1 is an
+ordinary `synced` mark, a lower bound. That is how a log that was opened by an
+older build, or under another policy, is told from one that was not.
+
+What follows from it:
+
+- **Going back** to 1.6, 1.7 or 1.8 works. The first open by such a build writes
+  the whole log to the disk again, once, since a mark of 1 covers nothing.
+- The first open under `CutUnsynced` after that treats the log as `Strict` does,
+  and writes an exact mark.
+- **A build before 1.6 must not open such a log.** It ignores the file, so it
+  would leave an exact mark in place behind records it acknowledged, and a later
+  open under `CutUnsynced` could cut them.
+- **Copying the files of a log in use: copy `synced` last.** Copied before the
+  segments, it lies behind records in them that were acknowledged.
+
 ### Secure delete (since 1.5)
 
 With secure delete on, every byte a truncation drops is overwritten with zeros

@@ -9,7 +9,7 @@
 #╚═══════════════════════════════╝
 [package]
 name    = "wal-db"
-version = "1.8.2"
+version = "1.9.0"
 
 rust-version = "1.85"
 edition = "2024"
@@ -84,11 +84,17 @@ crc32c    = "0.6"
 criterion = { version = "0.5", features = ["html_reports"] }
 proptest  = "1"
 tempfile  = "3"
+# The last release without `OpenPolicy::CutUnsynced`: the tests hand a log back
+# and forth between it and this build.
+wal-db-1-8 = { package = "wal-db", version = "=1.8.2" }
 
 # Linux only: `tests/page_cache.rs` reads the page cache's dirty count with
 # `cachestat(2)` to check that an acknowledged sync left nothing unflushed.
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 libc = "0.2"
+# The crash-test kit's other backend cuts the power on a real ext4 or XFS
+# (`tests/crash_cut_unsynced.rs`), with this crate built as it ships.
+outage = "0.9"
 
 # `loom` is a normal (not dev) dependency under `--cfg loom` only: the library's
 # own synchronization primitives switch to loom's instrumented types so the
@@ -113,6 +119,10 @@ harness = false
 
 [[bench]]
 name    = "compare"
+harness = false
+
+[[bench]]
+name    = "commit_mark"
 harness = false
 
 # The typed-records example needs the `pack-io` feature, so it is only built

@@ -151,7 +151,7 @@ pub use crate::config::{OpenPolicy, RecoveryPolicy, WalConfig};
 pub use crate::error::{Result, WalError};
 pub use crate::lsn::Lsn;
 pub use crate::segment::SegmentedStore;
-pub use crate::store::{FileStore, MemStore, WalStore};
+pub use crate::store::{FileStore, MemStore, SyncedMark, WalStore};
 pub use crate::wal::{Record, Wal, WalIter};
 
 /// The `pack-io` codec, re-exported so typed-record consumers can derive
