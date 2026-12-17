@@ -6,19 +6,26 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 jobs:
-  torn:
-    name: Torn group (${{ matrix.fs }})
+  one-writer:
+    name: ${{ matrix.fs }}, ${{ matrix.test }}, pause ${{ matrix.pause }} ms
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         fs: [ext4, xfs]
+        test: [one_writer_plain, one_writer_across, one_writer_large]
+        pause: ["0"]
+        include:
+          - { fs: ext4, test: one_writer_paused, pause: "200", flusher: "2" }
+          - { fs: xfs, test: one_writer_paused, pause: "200", flusher: "2" }
+          - { fs: ext4, test: one_writer_paused, pause: "40000" }
+          - { fs: xfs, test: one_writer_paused, pause: "40000" }
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo test --test crash_cut_unsynced --no-run
+      - run: cargo test --release --test crash_cut_unsynced --no-run
       - run: |
           set -eu
           sudo timeout 300 apt-get update -qq || true
@@ -29,9 +36,16 @@ jobs:
             sudo timeout 600 apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
             sudo modprobe dm-log-writes
           fi
+      - name: The kernel writes dirty pages back sooner
+        if: matrix.flusher
+        run: |
+          sudo sysctl vm.dirty_writeback_centisecs=${{ matrix.flusher }}
+          sudo sysctl vm.dirty_expire_centisecs=${{ matrix.flusher }}
       - run: |
           set -euo pipefail
+          uname -r; sysctl vm.dirty_writeback_centisecs vm.dirty_expire_centisecs
           sudo mkdir -p /mnt/wal
+          WAL_CRASH_PAUSE_MS=${{ matrix.pause }} \
           WAL_CRASH_FS=${{ matrix.fs }} WAL_CRASH_WORK="$RUNNER_TEMP/wal" WAL_CRASH_MNT=/mnt/wal \
-            cargo test --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture \
-            torn_by many_writers
+            cargo test --release --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture \
+            ${{ matrix.test }}

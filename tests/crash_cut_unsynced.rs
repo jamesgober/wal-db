@@ -262,14 +262,23 @@ fn threads(disk: Disk, name: &str, size: u64) -> usize {
 // record whose neighbour below is still on its way. The file then has a hole
 // with a whole record behind it until the next flush.
 
-/// The record sizes of the tests below: small ones and ones of many pages.
+/// Record `i`: its number, then bytes that go with it.
+fn numbered(i: usize, len: usize) -> Vec<u8> {
+    let mut data = vec![(i % 251) as u8 + 1; len];
+    data[..4].copy_from_slice(&(i as u32).to_le_bytes());
+    data
+}
+
+/// Records of two tests below: small ones and ones of many pages.
 fn mixed(i: usize) -> Vec<u8> {
-    vec![i as u8 + 1; [300, 21_000, 90, 5_000, 700, 60_000][i % 6] + i]
+    numbered(i, [300, 21_000, 90, 5_000, 700, 60_000][i % 6] + i)
 }
 
 /// What one run found.
 #[derive(Debug, Default)]
 struct Torn {
+    /// The log was written under `Strict`, so only that policy opens it.
+    written_strict: bool,
     /// States checked, those of a second cut during the open included.
     states: AtomicUsize,
     /// Those that `Strict` refuses, in a copy.
@@ -314,10 +323,17 @@ impl Torn {
                 Err(e) => return Err(e.to_string()),
             }
         }
-        let wal = match Wal::open_segmented_with(&dir, size, config(OpenPolicy::CutUnsynced)) {
+        let policy = if self.written_strict {
+            OpenPolicy::Strict
+        } else {
+            OpenPolicy::CutUnsynced
+        };
+        let wal = match Wal::open_segmented_with(&dir, size, config(policy)) {
             Ok(wal) => wal,
             Err(WalError::Corruption { .. }) => {
-                add(&self.cut);
+                if !self.written_strict {
+                    add(&self.cut);
+                }
                 return Ok(());
             }
             Err(e) => return Err(e.to_string()),
@@ -325,8 +341,9 @@ impl Torn {
         let mut found = BTreeSet::new();
         for entry in wal.iter().map_err(|e| e.to_string())? {
             let entry = entry.map_err(|e| e.to_string())?;
-            let i = usize::from(entry.data()[0]) - 1;
-            if entry.data() != mixed(i) || !found.insert(i) {
+            let (number, _) = entry.data().split_first_chunk().unwrap();
+            let i = u32::from_le_bytes(*number) as usize;
+            if entry.data() != numbered(i, entry.data().len()) || !found.insert(i) {
                 return Err(format!(
                     "record {i} is not what was written, or there twice"
                 ));
@@ -341,10 +358,12 @@ impl Torn {
     /// Prints the counts and returns how many states each policy refused.
     fn counts(self, name: &str) -> (usize, usize) {
         let (strict, cut) = (self.strict.into_inner(), self.cut.into_inner());
-        println!(
-            "{name}: {} states, Strict refused {strict}, CutUnsynced refused {cut}",
-            self.states.into_inner()
-        );
+        let states = self.states.into_inner();
+        if self.written_strict {
+            println!("{name}: {states} states, Strict refused {strict}");
+        } else {
+            println!("{name}: {states} states, Strict refused {strict}, CutUnsynced refused {cut}");
+        }
         (strict, cut)
     }
 }
@@ -530,6 +549,92 @@ fn writers(disk: Disk, name: &str, size: u64) -> (usize, usize) {
         )
         .unwrap();
     torn.counts(name)
+}
+
+/// One writer at a time: a group of records, one sync, the next group. The
+/// shape of a database whose commits take turns at the log.
+#[cfg(all(target_os = "linux", not(outage)))]
+#[derive(Clone, Copy)]
+struct OneWriter {
+    segment: u64,
+    /// How many records each group has.
+    groups: &'static [usize],
+    /// The length of record `i`.
+    len: fn(usize) -> usize,
+    /// How long the writer stops half way through a group, and again before
+    /// its sync.
+    pause: std::time::Duration,
+    /// Whether another file on the same file system is written and flushed
+    /// all the while.
+    neighbour: bool,
+}
+
+/// Returns how many states each policy refused.
+#[cfg(all(target_os = "linux", not(outage)))]
+fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize) {
+    use std::io::Write;
+    use std::sync::atomic::AtomicBool;
+
+    let torn = Torn {
+        written_strict: policy == OpenPolicy::Strict,
+        ..Torn::default()
+    };
+    let name = format!("{name}-{policy:?}");
+    let report = Torn::kit(Disk::Real, &name)
+        .run(
+            |root: &Path, acks: &mut Acks<Option<usize>>| {
+                acks.push(None);
+                let config = config(policy).with_secure_delete(true);
+                let wal = Wal::open_segmented_with(root.join("log"), shape.segment, config)?;
+                let done = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    let neighbour = scope.spawn(|| {
+                        let mut file = std::fs::File::create(root.join("neighbour"))?;
+                        while shape.neighbour && !done.load(Ordering::SeqCst) {
+                            file.write_all(&[7; 100])?;
+                            file.sync_all()?;
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Ok::<(), std::io::Error>(())
+                    });
+                    let mut write = || {
+                        let mut next = 0;
+                        for &group in shape.groups {
+                            let first = next;
+                            for turn in 0..group {
+                                if turn == group / 2 {
+                                    std::thread::sleep(shape.pause);
+                                }
+                                let _ = wal.append(&numbered(next, (shape.len)(next)))?;
+                                next += 1;
+                            }
+                            std::thread::sleep(shape.pause);
+                            wal.sync()?;
+                            // Each push is a mark in the device's log: the
+                            // last one says it for the group.
+                            debug_assert!(first < next);
+                            acks.push(Some(next - 1));
+                        }
+                        Ok::<(), Failed>(())
+                    };
+                    let written = write();
+                    done.store(true, Ordering::SeqCst);
+                    neighbour.join().unwrap()?;
+                    written
+                })
+            },
+            |root: &Path, acks: &[Option<usize>]| {
+                // A sync covers every record before it.
+                let all: Vec<Option<usize>> = match acks.iter().flatten().max() {
+                    Some(&last) => (0..=last).map(Some).collect(),
+                    None => Vec::new(),
+                };
+                torn.check(root, shape.segment, &all)
+            },
+        )
+        .unwrap();
+    println!("{name}: {report}");
+    torn.counts(&name)
 }
 
 /// The sizes of a segment in the two tests: many segments, and one.
@@ -934,6 +1039,7 @@ mod simulated {
 #[cfg(all(target_os = "linux", not(outage)))]
 mod real {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     #[ignore = "needs root, dm-log-writes and a mount point"]
@@ -975,6 +1081,91 @@ mod real {
             let (strict, cut) = late(Disk::Real, &format!("late-{size}"), size);
             assert!(strict > 0 && cut == 0, "{strict} and {cut}");
         }
+    }
+
+    /// Runs one shape as a log under each policy. How many states `Strict`
+    /// refuses is for reading; `CutUnsynced` refuses none.
+    fn both(name: &str, shape: OneWriter) {
+        let _ = one_writer(name, OpenPolicy::Strict, shape);
+        let (_, cut) = one_writer(name, OpenPolicy::CutUnsynced, shape);
+        assert_eq!(cut, 0);
+    }
+
+    const ONE_WRITER: OneWriter = OneWriter {
+        segment: 16 << 20,
+        groups: &[
+            1, 8, 3, 20, 5, 1, 2, 13, 1, 30, 4, 1, 6, 2, 9, 1, 17, 3, 1, 24,
+        ],
+        len: |i| 150 + i * 397 % 1_900,
+        pause: Duration::ZERO,
+        neighbour: false,
+    };
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_plain() {
+        both("one-writer", ONE_WRITER);
+        let neighbour = true;
+        both(
+            "one-writer-neighbour",
+            OneWriter {
+                neighbour,
+                ..ONE_WRITER
+            },
+        );
+    }
+
+    /// Every group goes over the end of a segment.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_across_segments() {
+        let cross = OneWriter {
+            segment: 16_384,
+            groups: &[20, 17, 24, 18, 30, 16, 21, 19],
+            ..ONE_WRITER
+        };
+        both("cross", cross);
+        let neighbour = true;
+        both("cross-neighbour", OneWriter { neighbour, ..cross });
+    }
+
+    /// Groups of 6 MiB in segments of 16 MiB.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_large_groups() {
+        let large = OneWriter {
+            groups: &[2, 60, 1, 60, 3, 60],
+            len: |i| 100_000 + i * 977 % 9_000,
+            neighbour: true,
+            ..ONE_WRITER
+        };
+        both("large", large);
+    }
+
+    /// The writer stops long enough for the kernel to write part of a group
+    /// on its own. `WAL_CRASH_PAUSE_MS` goes with the `vm.dirty_*` settings
+    /// of the machine: by default the kernel waits 30 seconds.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_paused() {
+        let Some(pause) = std::env::var("WAL_CRASH_PAUSE_MS").ok() else {
+            panic!("WAL_CRASH_PAUSE_MS is not set");
+        };
+        let pause = Duration::from_millis(pause.parse().unwrap());
+        let long = pause > Duration::from_secs(5);
+        let paused = OneWriter {
+            groups: if long {
+                &[3, 20, 13]
+            } else {
+                &[3, 20, 13, 1, 30, 4, 17, 24]
+            },
+            pause,
+            neighbour: !long,
+            ..ONE_WRITER
+        };
+        both("paused", paused);
+        let segment = 16_384;
+        both("paused-cross", OneWriter { segment, ..paused });
     }
 
     /// Without anything held back. How many `Strict` refuses is for reading.
