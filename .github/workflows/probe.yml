@@ -6,26 +6,46 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
 jobs:
-  order:
-    name: Order (${{ matrix.fs }})
+  ubuntu:
+    name: Ubuntu (${{ matrix.fs }}, ${{ matrix.test }})
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         fs: [ext4, xfs]
+        test: [one_writer_later, one_writer_busy]
     steps:
       - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --release --test crash_cut_unsynced --no-run
       - run: |
-          sudo apt-get update -qq || true
-          sudo apt-get install -y -qq xfsprogs
-          mkdir "$RUNNER_TEMP/o" && cd "$RUNNER_TEMP/o"
-          sudo python3 "$GITHUB_WORKSPACE/.github/probe/order.py" ${{ matrix.fs }}
+          set -eu
+          sudo timeout 300 apt-get update -qq || true
+          sudo timeout 600 apt-get install -y -qq xfsprogs
+          if ! sudo modprobe dm-log-writes; then
+            sudo timeout 600 apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe dm-log-writes
+          fi
+          uname -r
+          if [ ${{ matrix.test }} = one_writer_busy ]; then
+            sudo sysctl vm.dirty_writeback_centisecs=1 vm.dirty_expire_centisecs=1
+          fi
+          sudo mkdir -p /mnt/wal
+          WAL_CRASH_FS=${{ matrix.fs }} WAL_CRASH_WORK="$RUNNER_TEMP/wal" WAL_CRASH_MNT=/mnt/wal \
+            cargo test --release --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture \
+            ${{ matrix.test }}
 
   # The same on the kernel of Enterprise Linux 9.
-  order-el9:
-    name: Order on EL9
+  el9:
+    name: EL9 (${{ matrix.fs }}, ${{ matrix.test }})
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+        test: [one_writer_later, one_writer_busy, one_writer_plain, one_writer_across, torn_by]
     steps:
       - uses: actions/checkout@v5
       - name: Start the machine
@@ -51,13 +71,24 @@ jobs:
             sleep 5
           done
           tail -50 console.log; exit 1
-      - name: Order
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - name: Run
         run: |
-          set -eu
+          set -euo pipefail
+          cargo test --release --target x86_64-unknown-linux-musl --test crash_cut_unsynced --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .target.name == "crash_cut_unsynced") | .executable' > exe
           cd "$RUNNER_TEMP/vm"
-          scp -q -i key -P 2222 -o StrictHostKeyChecking=no "$GITHUB_WORKSPACE/.github/probe/order.py" t@localhost:
+          scp -q -i key -P 2222 -o StrictHostKeyChecking=no "$(cat "$GITHUB_WORKSPACE/exe")" t@localhost:crash
           ssh -i key -p 2222 -o StrictHostKeyChecking=no t@localhost '
+            set -e
             uname -r
-            sudo dnf -y -q install xfsprogs e2fsprogs "kernel-modules-extra-$(uname -r)" || true
-            sudo modprobe dm-log-writes && sudo dmsetup targets | grep log-writes || echo "no dm-log-writes here"
-            sudo python3 order.py ext4; sudo python3 order.py xfs'
+            sudo dnf -y -q install xfsprogs e2fsprogs "kernel-modules-extra-$(uname -r)" > /dev/null
+            sudo modprobe dm-log-writes
+            if [ ${{ matrix.test }} = one_writer_busy ]; then
+              sudo sysctl vm.dirty_writeback_centisecs=1 vm.dirty_expire_centisecs=1
+            fi
+            sudo mkdir -p /mnt/wal
+            WAL_CRASH_FS=${{ matrix.fs }} WAL_CRASH_WORK=$HOME/wal WAL_CRASH_MNT=/mnt/wal \
+              ./crash --ignored --test-threads=1 --nocapture ${{ matrix.test }}'

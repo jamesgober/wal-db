@@ -601,7 +601,7 @@ fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize
                         while shape.neighbour && !done.load(Ordering::SeqCst) {
                             file.write_all(&[7; 100])?;
                             file.sync_all()?;
-                            std::thread::sleep(std::time::Duration::from_millis(5));
+                            std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         Ok::<(), std::io::Error>(())
                     });
@@ -1217,10 +1217,11 @@ mod real {
                                 next += 1;
                             }
                             if wal.len() > from {
-                                let range =
-                                    format!("sync_range -b -w -a {from} {}", wal.len() - from);
+                                // Two commands: `xfs_io` takes one flag at a time.
+                                let range = format!("{from} {}", wal.len() - from);
                                 let done = std::process::Command::new("xfs_io")
-                                    .args(["-c", &range])
+                                    .args(["-c", &format!("sync_range -w {range}")])
+                                    .args(["-c", &format!("sync_range -b {range}")])
                                     .arg(root.join("log").join(format!("{:020}.wal", 0)))
                                     .output()?;
                                 assert!(
@@ -1240,9 +1241,22 @@ mod real {
                     |root: &Path, acks: &[Option<usize>]| torn.check(root, size, acks),
                 )
                 .unwrap();
-            let (_, cut) = torn.counts(&name);
-            assert_eq!(cut, 0);
+            let (strict, cut) = torn.counts(&name);
+            assert!(strict > 0 && cut == 0, "{strict} and {cut}");
         }
+    }
+
+    /// Short stops, and another file flushed every millisecond.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_busy() {
+        let busy = OneWriter {
+            groups: &[6; 60],
+            pause: Duration::from_millis(12),
+            neighbour: true,
+            ..ONE_WRITER
+        };
+        both("busy", busy);
     }
 
     /// Without anything held back. How many `Strict` refuses is for reading.
