@@ -14,11 +14,13 @@ jobs:
       fail-fast: false
       matrix:
         fs: [ext4, xfs]
-        test: [one_writer_plain, one_writer_across, one_writer_large]
+        test: [one_writer_plain, one_writer_across, one_writer_large_groups, one_writer_later]
         pause: ["0"]
         include:
           - { fs: ext4, test: one_writer_paused, pause: "200", flusher: "2" }
           - { fs: xfs, test: one_writer_paused, pause: "200", flusher: "2" }
+          - { fs: ext4, test: one_writer_large_and_slow, pause: "200", flusher: "2" }
+          - { fs: xfs, test: one_writer_large_and_slow, pause: "200", flusher: "2" }
           - { fs: ext4, test: one_writer_paused, pause: "40000" }
           - { fs: xfs, test: one_writer_paused, pause: "40000" }
     steps:
@@ -29,9 +31,7 @@ jobs:
       - run: |
           set -eu
           sudo timeout 300 apt-get update -qq || true
-          if [ "${{ matrix.fs }}" = xfs ]; then
-            sudo timeout 600 apt-get install -y -qq xfsprogs
-          fi
+          sudo timeout 600 apt-get install -y -qq xfsprogs
           if ! sudo modprobe dm-log-writes; then
             sudo timeout 600 apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
             sudo modprobe dm-log-writes
@@ -49,3 +49,43 @@ jobs:
           WAL_CRASH_FS=${{ matrix.fs }} WAL_CRASH_WORK="$RUNNER_TEMP/wal" WAL_CRASH_MNT=/mnt/wal \
             cargo test --release --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture \
             ${{ matrix.test }}
+
+  # In which order the kernel writes a file's pages back on its own: a page
+  # that was flushed half full and then filled, and the pages after it.
+  order:
+    name: Order of writeback (${{ matrix.fs }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+    steps:
+      - run: |
+          set -eu
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq xfsprogs
+          truncate -s 512M disk.img
+          mkfs.${{ matrix.fs }} -q disk.img
+          sudo mkdir -p /mnt/o && sudo mount -o loop disk.img /mnt/o && sudo chmod 777 /mnt/o
+          sudo sysctl vm.dirty_writeback_centisecs=10 vm.dirty_expire_centisecs=10
+          dev=$(findmnt -no SOURCE /mnt/o); echo "$dev"; stat -c '%t %T' "$dev"
+          cat > w.py <<'P'
+          import os, time
+          fd = os.open("/mnt/o/log", os.O_RDWR | os.O_CREAT)
+          at = 0
+          def add(n):
+              global at
+              os.pwrite(fd, b"r" * n, at); at += n
+          add(1000); os.fdatasync(fd)
+          for turn in range(5):
+              time.sleep(1)
+              open("/sys/kernel/tracing/trace_marker", "w").write(f"turn {turn}: the group starts at {at}, page {at // 4096}\n")
+              for _ in range(12): add(1500)
+              time.sleep(1)
+              open("/sys/kernel/tracing/trace_marker", "w").write(f"turn {turn}: sync, the log is {at}\n")
+              os.fdatasync(fd)
+          P
+          sudo sh -c 'echo > /sys/kernel/tracing/trace; echo 1 > /sys/kernel/tracing/events/block/block_bio_queue/enable; echo 1 > /sys/kernel/tracing/tracing_on'
+          sudo python3 w.py
+          sudo filefrag -v /mnt/o/log || true
+          sudo grep -E "turn|$(stat -c '%t' "$dev" | xargs -I{} printf '%d' 0x{}),$(stat -c '%T' "$dev" | xargs -I{} printf '%d' 0x{}) " /sys/kernel/tracing/trace

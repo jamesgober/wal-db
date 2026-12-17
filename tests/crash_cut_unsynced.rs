@@ -281,6 +281,9 @@ struct Torn {
     written_strict: bool,
     /// States checked, those of a second cut during the open included.
     states: AtomicUsize,
+    /// Those that hold records no acknowledgement covers: the power went
+    /// with part of a group, or all of it, already on the disk.
+    ahead: AtomicUsize,
     /// Those that `Strict` refuses, in a copy.
     strict: AtomicUsize,
     /// Those that `CutUnsynced` refuses.
@@ -349,6 +352,9 @@ impl Torn {
                 ));
             }
         }
+        if found.len() > acks.iter().flatten().count() {
+            add(&self.ahead);
+        }
         match acks.iter().flatten().find(|i| !found.contains(*i)) {
             Some(i) => Err(format!("record {i} was acknowledged, {found:?} are left")),
             None => Ok(()),
@@ -359,10 +365,12 @@ impl Torn {
     fn counts(self, name: &str) -> (usize, usize) {
         let (strict, cut) = (self.strict.into_inner(), self.cut.into_inner());
         let states = self.states.into_inner();
+        let ahead = self.ahead.into_inner();
+        let states = format!("{states} states, {ahead} with unacknowledged records");
         if self.written_strict {
-            println!("{name}: {states} states, Strict refused {strict}");
+            println!("{name}: {states}, Strict refused {strict}");
         } else {
-            println!("{name}: {states} states, Strict refused {strict}, CutUnsynced refused {cut}");
+            println!("{name}: {states}, Strict refused {strict}, CutUnsynced refused {cut}");
         }
         (strict, cut)
     }
@@ -1166,6 +1174,75 @@ mod real {
         both("paused", paused);
         let segment = 16_384;
         both("paused-cross", OneWriter { segment, ..paused });
+    }
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_large_and_slow() {
+        let large = OneWriter {
+            groups: &[2, 60, 1, 60, 3, 60, 1, 60, 2, 60, 1, 60],
+            len: |i| 100_000 + i * 977 % 9_000,
+            pause: Duration::from_millis(200),
+            neighbour: true,
+            ..ONE_WRITER
+        };
+        both("large-paused", large);
+    }
+
+    /// One writer, and the kernel writes the later pages of a group before
+    /// the page the group starts in. `sync_file_range` has it do so here.
+    /// Then another file is flushed, which commits the log's new size.
+    #[test]
+    #[ignore = "needs root, dm-log-writes, xfs_io and a mount point"]
+    fn test_one_writer_later_pages_first() {
+        use std::io::Write;
+        for policy in [OpenPolicy::Strict, OpenPolicy::CutUnsynced] {
+            let torn = Torn {
+                written_strict: policy == OpenPolicy::Strict,
+                ..Torn::default()
+            };
+            let size = 16 << 20;
+            let name = format!("later-first-{policy:?}");
+            let _ = Torn::kit(Disk::Real, &name)
+                .run(
+                    |root: &Path, acks: &mut Acks<Option<usize>>| {
+                        acks.push(None);
+                        let wal = Wal::open_segmented_with(root.join("log"), size, config(policy))?;
+                        let mut other = std::fs::File::create(root.join("neighbour"))?;
+                        let mut next = 0;
+                        for group in [1, 6, 6, 6, 6] {
+                            let from = (wal.len() / 4_096 + 1) * 4_096;
+                            for _ in 0..group {
+                                let _ = wal.append(&numbered(next, 900))?;
+                                next += 1;
+                            }
+                            if wal.len() > from {
+                                let range =
+                                    format!("sync_range -b -w -a {from} {}", wal.len() - from);
+                                let done = std::process::Command::new("xfs_io")
+                                    .args(["-c", &range])
+                                    .arg(root.join("log").join(format!("{:020}.wal", 0)))
+                                    .output()?;
+                                assert!(
+                                    done.status.success() && done.stderr.is_empty(),
+                                    "{done:?}"
+                                );
+                                other.write_all(b"x")?;
+                                other.sync_all()?;
+                            }
+                            wal.sync()?;
+                            for i in next - group..next {
+                                acks.push(Some(i));
+                            }
+                        }
+                        Ok::<(), Failed>(())
+                    },
+                    |root: &Path, acks: &[Option<usize>]| torn.check(root, size, acks),
+                )
+                .unwrap();
+            let (_, cut) = torn.counts(&name);
+            assert_eq!(cut, 0);
+        }
     }
 
     /// Without anything held back. How many `Strict` refuses is for reading.
