@@ -1,0 +1,687 @@
+//! Power cuts under [`OpenPolicy::CutUnsynced`]: no state of a power cut is
+//! refused, no record a sync acknowledged is lost, and damage to one is never
+//! cut, also when an older wal-db wrote to the log in between.
+//!
+//! Every test runs on the `outage` kit's simulated disk:
+//!
+//! ```text
+//! RUSTFLAGS="--cfg outage" cargo test --test crash_cut_unsynced
+//! RUSTFLAGS="--cfg outage --cfg windows_path" cargo test --test crash_cut_unsynced
+//! ```
+//!
+//! and on a real ext4 or XFS over `dm-log-writes`, where this crate and the
+//! older one are built as they ship. That needs Linux and root, or `sudo`
+//! without a password:
+//!
+//! ```text
+//! WAL_CRASH_FS=xfs WAL_CRASH_WORK=/tmp/wal WAL_CRASH_MNT=/mnt/wal \
+//!   cargo test --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture
+//! ```
+
+#![cfg(any(outage, target_os = "linux"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::print_stdout,
+    missing_docs
+)]
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use outage::{Acks, Budget, Outage, Report};
+use wal_db::{Lsn, OpenPolicy, Wal, WalConfig, WalError, WalStore};
+
+type Failed = Box<dyn std::error::Error + Send + Sync>;
+
+const LARGE: u64 = 1 << 20;
+
+fn config(policy: OpenPolicy) -> WalConfig {
+    WalConfig::new().with_open_policy(policy)
+}
+
+/// The bytes of record `i`, each of another length.
+fn record(i: usize) -> Vec<u8> {
+    vec![i as u8 + 1; 600 + 37 * i]
+}
+
+/// The disk a test runs on.
+#[derive(Clone, Copy)]
+enum Disk {
+    /// The simulated one, which tears a write at every `block` bytes.
+    #[cfg_attr(not(outage), allow(dead_code))]
+    Simulated { block: u64 },
+    #[cfg_attr(any(outage, not(target_os = "linux")), allow(dead_code))]
+    Real,
+}
+
+impl Disk {
+    fn kit(self, name: &str) -> Outage {
+        match self {
+            Disk::Simulated { block } => {
+                // The rule for names that fits the code path built, as in
+                // `tests/crash.rs`.
+                #[cfg(any(not(unix), windows_path))]
+                let model = outage::Model::ordered();
+                #[cfg(all(unix, not(windows_path)))]
+                let model = outage::Model::strict();
+                Outage::new()
+                    .model(model.block(block))
+                    .budget(Budget::new(1 << 10, 1 << 15))
+                    .recovery(Budget::new(4, 1 << 10))
+            }
+            Disk::Real => {
+                use outage::kernel::{FileSystem, Kernel};
+                let var = |v: &str| {
+                    PathBuf::from(std::env::var_os(v).unwrap_or_else(|| panic!("{v} is not set")))
+                };
+                let fs = match std::env::var("WAL_CRASH_FS").as_deref() {
+                    Ok("xfs") => FileSystem::Xfs,
+                    Ok("ext4") => FileSystem::Ext4,
+                    other => panic!("WAL_CRASH_FS is {other:?}, not ext4 or xfs"),
+                };
+                let kernel = Kernel::new(var("WAL_CRASH_WORK").join(name), var("WAL_CRASH_MNT"))
+                    .file_system(fs)
+                    .subsets(8);
+                Outage::new().kernel(kernel).recovery(Budget::new(2, 32))
+            }
+        }
+    }
+}
+
+/// The numbers of the records in the log, in order.
+fn read(wal: &Wal<impl WalStore>) -> Result<Vec<usize>, String> {
+    let mut found = Vec::new();
+    for entry in wal.iter().map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let i = usize::from(entry.data()[0]) - 1;
+        if entry.data() != record(i) {
+            return Err(format!("record {i} is not what was written"));
+        }
+        found.push(i);
+    }
+    Ok(found)
+}
+
+fn print(name: &str, report: &Report, refused: &AtomicUsize) {
+    println!(
+        "{name}: {} states, {} refused",
+        report.states_checked,
+        refused.load(Ordering::SeqCst)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// One writer
+// ---------------------------------------------------------------------------
+
+/// Groups of one to four records, each synced once, from the first open of a
+/// new log on. Returns how many states the open refused.
+fn groups(disk: Disk, name: &str, config: WalConfig, size: u64, drop_prefix: bool) -> usize {
+    let refused = AtomicUsize::new(0);
+    let report = disk
+        .kit(name)
+        .run(
+            |root: &Path, acks: &mut Acks<usize>| {
+                // So that the power also goes inside the first open.
+                acks.push(0);
+                let wal = Wal::open_segmented_with(root.join("log"), size, config)?;
+                let mut next = 0;
+                for (turn, group) in [1usize, 4, 3, 2].into_iter().enumerate() {
+                    let mut first = None;
+                    for _ in 0..group {
+                        let at = wal.append(&record(next))?;
+                        let _ = first.get_or_insert(at);
+                        next += 1;
+                    }
+                    wal.sync()?;
+                    acks.push(next);
+                    if turn == 1 && drop_prefix {
+                        // Up to record 1.
+                        let _ = wal.truncate_before(first.unwrap())?;
+                    }
+                }
+                Ok::<(), Failed>(())
+            },
+            |root: &Path, acks: &[usize]| {
+                let acked = acks.last().copied().unwrap_or(0);
+                let wal = match Wal::open_segmented_with(root.join("log"), size, config) {
+                    Ok(wal) => wal,
+                    Err(WalError::Corruption { .. }) => {
+                        let _ = refused.fetch_add(1, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                let found = read(&wal)?;
+                let first = usize::from(drop_prefix && found.first() == Some(&1));
+                if found != (first..first + found.len()).collect::<Vec<_>>() {
+                    return Err(format!("the log holds {found:?}"));
+                }
+                if first + found.len() < acked {
+                    return Err(format!("{acked} were acknowledged, {found:?} are left"));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+    print(name, &report, &refused);
+    assert!(report.states_checked > 0);
+    refused.into_inner()
+}
+
+fn no_group_is_refused(disk: Disk) {
+    for size in [2_000, LARGE] {
+        for wipe in [false, true] {
+            for drop_prefix in [false, true] {
+                let name = format!("groups-{size}-wipe-{wipe}-drop-{drop_prefix}");
+                let cut = config(OpenPolicy::CutUnsynced).with_secure_delete(wipe);
+                assert_eq!(groups(disk, &name, cut, size, drop_prefix), 0, "{name}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Several writers
+// ---------------------------------------------------------------------------
+
+/// Three threads append and sync at once, so a group is torn while another
+/// thread's sync writes the mark. Returns how many states were refused.
+fn threads(disk: Disk, name: &str, size: u64) -> usize {
+    const THREADS: usize = 3;
+    const EACH: usize = 3;
+    let config = config(OpenPolicy::CutUnsynced).with_secure_delete(true);
+    let refused = AtomicUsize::new(0);
+    let report = disk
+        .kit(name)
+        .run(
+            |root: &Path, acks: &mut Acks<Option<usize>>| {
+                acks.push(None);
+                let wal = Wal::open_segmented_with(root.join("log"), size, config)?;
+                let acks = Mutex::new(acks);
+                let start = std::sync::Barrier::new(THREADS);
+                std::thread::scope(|scope| {
+                    let running: Vec<_> = (0..THREADS)
+                        .map(|thread| {
+                            let (wal, acks, start) = (&wal, &acks, &start);
+                            scope.spawn(move || {
+                                let _ = start.wait();
+                                for turn in 0..EACH {
+                                    let i = thread * EACH + turn;
+                                    let _ = wal.append(&record(i))?;
+                                    wal.sync()?;
+                                    acks.lock().unwrap().push(Some(i));
+                                }
+                                Ok::<(), WalError>(())
+                            })
+                        })
+                        .collect();
+                    for thread in running {
+                        thread.join().unwrap()?;
+                    }
+                    Ok::<(), Failed>(())
+                })
+            },
+            |root: &Path, acks: &[Option<usize>]| {
+                let wal = match Wal::open_segmented_with(root.join("log"), size, config) {
+                    Ok(wal) => wal,
+                    Err(WalError::Corruption { .. }) => {
+                        let _ = refused.fetch_add(1, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e.to_string()),
+                };
+                let found = read(&wal)?;
+                let set: BTreeSet<usize> = found.iter().copied().collect();
+                if set.len() != found.len() {
+                    return Err(format!("a record is there twice: {found:?}"));
+                }
+                match acks.iter().flatten().find(|i| !set.contains(*i)) {
+                    Some(i) => Err(format!("record {i} was acknowledged, {found:?} are left")),
+                    None => Ok(()),
+                }
+            },
+        )
+        .unwrap();
+    print(name, &report, &refused);
+    assert!(report.states_checked > 0);
+    refused.into_inner()
+}
+
+// ---------------------------------------------------------------------------
+// An older wal-db in between
+// ---------------------------------------------------------------------------
+
+/// What comes between two opens under the policy.
+#[derive(Clone, Copy, Debug)]
+enum Between {
+    Older,
+    OlderTruncates,
+    Strict,
+}
+
+#[derive(Clone, Copy)]
+enum Step {
+    Start,
+    Record(u64),
+    /// Everything from here on is dropped, on purpose.
+    Dropped(u64),
+}
+
+fn older() -> wal_db_1_8::WalConfig {
+    wal_db_1_8::WalConfig::new()
+        .with_open_policy(wal_db_1_8::OpenPolicy::Strict)
+        .with_secure_delete(true)
+}
+
+/// Change one byte in place, through the file system the test runs on.
+fn damage(dir: &Path, at: u64) -> std::io::Result<()> {
+    use std::io::{Seek, SeekFrom, Write};
+    let path = dir.join(format!("{:020}.wal", 0));
+    let mut file = outage::fs::OpenOptions::new().write(true).open(path)?;
+    let _ = file.seek(SeekFrom::Start(at))?;
+    file.write_all(&[0xEE])?;
+    file.sync_all()
+}
+
+/// `before` records under the policy, then an older build or another policy
+/// takes over, the power cut at every point, inside every open too. In each
+/// state an acknowledged record with another one behind it is then damaged:
+/// the open under the policy has to refuse it.
+fn in_between(disk: Disk, between: Between, before: usize, drop_prefix: bool) {
+    let name = format!("{between:?}-after-{before}-drop-{drop_prefix}");
+    let cut = config(OpenPolicy::CutUnsynced).with_secure_delete(true);
+    let strict = config(OpenPolicy::Strict).with_secure_delete(true);
+    let damaged = AtomicUsize::new(0);
+    let refused = AtomicUsize::new(0);
+    let report = disk
+        .kit(&name)
+        .run(
+            |root: &Path, acks: &mut Acks<Step>| {
+                let dir = root.join("log");
+                acks.push(Step::Start);
+                {
+                    let wal = Wal::open_segmented_with(&dir, LARGE, cut)?;
+                    let mut at = 0;
+                    for i in 0..before {
+                        at = wal.append_and_sync(&record(i))?.get();
+                        acks.push(Step::Record(at));
+                    }
+                    if drop_prefix {
+                        let _ = wal.truncate_before(Lsn::new(at))?;
+                    }
+                }
+                if matches!(between, Between::Strict) {
+                    let wal = Wal::open_segmented_with(&dir, LARGE, strict)?;
+                    for i in before..before + 3 {
+                        acks.push(Step::Record(wal.append_and_sync(&record(i))?.get()));
+                    }
+                    return Ok::<(), Failed>(());
+                }
+                let wal = wal_db_1_8::Wal::open_segmented_with(&dir, LARGE, older())?;
+                let first = wal.append_and_sync(&record(before))?;
+                acks.push(Step::Record(first.get()));
+                for i in before + 1..before + 3 {
+                    acks.push(Step::Record(wal.append_and_sync(&record(i))?.get()));
+                }
+                if matches!(between, Between::OlderTruncates) {
+                    acks.push(Step::Dropped(first.get() + 1));
+                    wal.truncate_after(first)?;
+                    for i in before + 3..before + 5 {
+                        acks.push(Step::Record(wal.append_and_sync(&record(i))?.get()));
+                    }
+                }
+                Ok(())
+            },
+            |root: &Path, steps: &[Step]| {
+                let dir = root.join("log");
+                let mut acked: Vec<u64> = Vec::new();
+                for step in steps {
+                    match *step {
+                        Step::Start => {}
+                        Step::Record(at) => acked.push(at),
+                        Step::Dropped(from) => acked.retain(|&at| at < from),
+                    }
+                }
+                let hit = match acked.as_slice() {
+                    [.., at, _] if !drop_prefix || acked.len() > before + 1 => Some(*at),
+                    _ => None,
+                };
+                if let Some(at) = hit {
+                    let _ = damaged.fetch_add(1, Ordering::SeqCst);
+                    damage(&dir, at + 8 + 50).map_err(|e| e.to_string())?;
+                }
+                match (hit, Wal::open_segmented_with(&dir, LARGE, cut)) {
+                    (_, Err(WalError::Corruption { .. })) => {
+                        if hit.is_none() {
+                            let _ = refused.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    }
+                    (_, Err(e)) => Err(e.to_string()),
+                    (Some(at), Ok(wal)) => {
+                        // The kit cuts the power inside the damage too: the
+                        // byte may not have changed.
+                        let left = read(&wal)?.len();
+                        let want = acked.len() - if drop_prefix { before } else { 0 };
+                        if left >= want {
+                            return Ok(());
+                        }
+                        Err(format!(
+                            "the record at {at} was damaged; the open cut {} bytes",
+                            wal.truncated_on_open()
+                        ))
+                    }
+                    (None, Ok(wal)) => {
+                        let left = read(&wal)?.len();
+                        if !drop_prefix && left < acked.len() {
+                            return Err(format!("{} acknowledged, {left} left", acked.len()));
+                        }
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .unwrap();
+    print(&name, &report, &refused);
+    assert!(damaged.into_inner() > 0);
+}
+
+fn nothing_is_cut_after_another_build(disk: Disk) {
+    for between in [Between::Older, Between::OlderTruncates, Between::Strict] {
+        for (before, drop_prefix) in [(0, false), (1, false), (2, false), (2, true)] {
+            in_between(disk, between, before, drop_prefix);
+        }
+    }
+}
+
+/// A log only an older build wrote to, opened again and again, with records
+/// cut off its end: no power cut leaves its mark above the end of the log, so
+/// the first open under the policy never takes it for one that lost records.
+fn a_mark_of_an_older_build_is_never_too_high(disk: Disk) {
+    let refused = AtomicUsize::new(0);
+    let report = disk
+        .kit("older-alone")
+        .run(
+            |root: &Path, acks: &mut Acks<()>| {
+                let open = || {
+                    wal_db_1_8::Wal::open_segmented_with(root.join("log"), 2_000, older())
+                        .map_err(Failed::from)
+                };
+                acks.push(());
+                let mut next = 0;
+                for turn in 0..3 {
+                    let wal = open()?;
+                    let mut lsns = Vec::new();
+                    for _ in 0..3 {
+                        lsns.push(wal.append(&record(next))?);
+                        next += 1;
+                    }
+                    wal.sync()?;
+                    acks.push(());
+                    drop(wal);
+                    // The mark is at the end of the log now.
+                    let wal = open()?;
+                    if turn < 2 {
+                        wal.truncate_after(lsns[turn])?;
+                        acks.push(());
+                    }
+                }
+                Ok::<(), Failed>(())
+            },
+            |root: &Path, _: &[()]| {
+                let dir = root.join("log");
+                let cut = config(OpenPolicy::CutUnsynced).with_secure_delete(true);
+                match Wal::open_segmented_with(&dir, 2_000, cut) {
+                    Ok(_) => Ok(()),
+                    Err(WalError::Corruption { reason, .. })
+                        if !reason.contains("had reached the disk") =>
+                    {
+                        let _ = refused.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    Err(e) => Err(e.to_string()),
+                }
+            },
+        )
+        .unwrap();
+    print("older-alone", &report, &refused);
+}
+
+// ---------------------------------------------------------------------------
+// The simulated disk
+// ---------------------------------------------------------------------------
+
+#[cfg(outage)]
+mod simulated {
+    use super::*;
+    use wal_db::{SegmentedStore, SyncedMark};
+
+    const DISK: Disk = Disk::Simulated { block: 512 };
+
+    #[test]
+    fn test_no_torn_group_is_refused_and_nothing_acknowledged_is_lost() {
+        no_group_is_refused(DISK);
+    }
+
+    /// The workload reaches what the policy is for: `Strict` refuses some.
+    #[test]
+    fn test_strict_refuses_some_of_the_same_states() {
+        let strict = config(OpenPolicy::Strict).with_secure_delete(true);
+        assert!(groups(DISK, "strict", strict, LARGE, false) > 0);
+    }
+
+    /// Inside the mark as well.
+    #[test]
+    fn test_a_write_torn_at_any_byte_is_not_refused_either() {
+        let cut = config(OpenPolicy::CutUnsynced).with_secure_delete(true);
+        for size in [2_000, LARGE] {
+            let name = format!("any-byte-{size}");
+            let disk = Disk::Simulated { block: 1 };
+            assert_eq!(groups(disk, &name, cut, size, true), 0);
+        }
+    }
+
+    #[test]
+    fn test_threads_that_append_and_sync_at_once() {
+        for turn in 0..4 {
+            for size in [2_000, LARGE] {
+                assert_eq!(threads(DISK, &format!("threads-{size}-{turn}"), size), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn test_nothing_is_cut_after_another_build_or_policy() {
+        nothing_is_cut_after_another_build(DISK);
+    }
+
+    #[test]
+    fn test_a_mark_of_an_older_build_is_never_above_the_end() {
+        a_mark_of_an_older_build_is_never_too_high(DISK);
+    }
+
+    /// A store over which another thread appends the next group while a mark
+    /// is being written: its bytes go in just before the mark's.
+    struct Racing {
+        inner: SegmentedStore,
+        frames: Vec<(u64, Vec<u8>)>,
+        ends: Vec<u64>,
+    }
+
+    impl WalStore for Racing {
+        fn write_at(&self, offset: u64, bytes: &[u8]) -> wal_db::Result<()> {
+            self.inner.write_at(offset, bytes)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+            self.inner.read_at(offset, buf)
+        }
+        fn truncate(&self, len: u64) -> wal_db::Result<()> {
+            self.inner.truncate(len)
+        }
+        fn sync(&self) -> wal_db::Result<()> {
+            self.inner.sync()
+        }
+        fn len(&self) -> wal_db::Result<u64> {
+            self.inner.len()
+        }
+        fn synced_to(&self) -> wal_db::Result<u64> {
+            self.inner.synced_to()
+        }
+        fn mark_synced(&self, offset: u64) -> wal_db::Result<()> {
+            self.inner.mark_synced(offset)
+        }
+        fn synced_mark(&self) -> wal_db::Result<SyncedMark> {
+            self.inner.synced_mark()
+        }
+        fn mark_synced_exactly(&self, offset: u64) -> wal_db::Result<()> {
+            let end = self.ends.iter().find(|&&end| end > offset);
+            if let (Some(&end), true) = (end, offset > 0) {
+                for (at, frame) in &self.frames {
+                    if (offset..end).contains(at) {
+                        self.inner.write_at(*at, frame)?;
+                    }
+                }
+            }
+            self.inner.mark_synced_exactly(offset)
+        }
+    }
+
+    /// The one refusal a power cut can still cause, as the docs say: the mark
+    /// itself is torn, inside a sector, while another thread's append is torn
+    /// too. Never with a whole mark, and never in place of a lost record.
+    #[test]
+    fn test_only_a_torn_mark_under_another_append_is_refused() {
+        const GROUPS: [usize; 3] = [1, 3, 2];
+        let cut = config(OpenPolicy::CutUnsynced);
+        // Small records, so that every combination of blocks is tried.
+        let data = |i: usize| vec![i as u8 + 1; 16];
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("log");
+        let wal = Wal::open(&file).unwrap();
+        let (mut lsns, mut ends) = (Vec::new(), Vec::new());
+        for group in GROUPS {
+            for _ in 0..group {
+                lsns.push(wal.append(&data(lsns.len())).unwrap().get());
+            }
+            ends.push(wal.len());
+        }
+        drop(wal);
+        let all = std::fs::read(&file).unwrap();
+        let frames = lsns
+            .iter()
+            .map(|&at| (at, all[at as usize..][..24].to_vec()));
+        let frames: Vec<(u64, Vec<u8>)> = frames.collect();
+
+        for block in [512, 8] {
+            let (torn, other) = (AtomicUsize::new(0), AtomicUsize::new(0));
+            let report = Disk::Simulated { block }
+                .kit("racing")
+                .budget(Budget::new(1 << 14, 1 << 18))
+                .run(
+                    |root: &Path, acks: &mut Acks<usize>| {
+                        acks.push(0);
+                        let store = Racing {
+                            inner: SegmentedStore::open(root.join("log"), LARGE)?,
+                            frames: frames.clone(),
+                            ends: ends.clone(),
+                        };
+                        let wal = Wal::with_store_and_config(store, cut)?;
+                        let mut next = 0;
+                        for group in GROUPS {
+                            for _ in 0..group {
+                                let _ = wal.append(&data(next))?;
+                                next += 1;
+                            }
+                            wal.sync()?;
+                            acks.push(next);
+                        }
+                        Ok::<(), Failed>(())
+                    },
+                    |root: &Path, acks: &[usize]| {
+                        let acked = acks.last().copied().unwrap_or(0);
+                        let dir = root.join("log");
+                        match Wal::open_segmented_with(&dir, LARGE, cut) {
+                            Ok(wal) => {
+                                let left = wal.iter().map_err(|e| e.to_string())?.count();
+                                if left < acked {
+                                    return Err(format!("{acked} acknowledged, {left} left"));
+                                }
+                            }
+                            Err(WalError::Corruption { .. }) => {
+                                let mark = SegmentedStore::open(&dir, LARGE)
+                                    .and_then(|store| store.synced_mark())
+                                    .map_err(|e| e.to_string())?;
+                                let count = match mark {
+                                    SyncedMark::None => &torn,
+                                    _ => &other,
+                                };
+                                let _ = count.fetch_add(1, Ordering::SeqCst);
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            print(&format!("racing-{block}, torn mark"), &report, &torn);
+            assert_eq!(other.into_inner(), 0);
+            assert_eq!(torn.into_inner() > 0, block == 8);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A real file system
+// ---------------------------------------------------------------------------
+
+#[cfg(all(target_os = "linux", not(outage)))]
+mod real {
+    use super::*;
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_no_torn_group_is_refused_and_nothing_acknowledged_is_lost() {
+        no_group_is_refused(Disk::Real);
+    }
+
+    /// For comparison, not a rule: how many of the same states `Strict`
+    /// refuses.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_count_what_strict_refuses() {
+        for size in [2_000, LARGE] {
+            for drop_prefix in [false, true] {
+                let strict = config(OpenPolicy::Strict).with_secure_delete(true);
+                let name = format!("strict-{size}-drop-{drop_prefix}");
+                let _ = groups(Disk::Real, &name, strict, size, drop_prefix);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_threads_that_append_and_sync_at_once() {
+        for turn in 0..3 {
+            for size in [2_000, LARGE] {
+                let name = format!("threads-{size}-{turn}");
+                assert_eq!(threads(Disk::Real, &name, size), 0);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_nothing_is_cut_after_an_older_build() {
+        nothing_is_cut_after_another_build(Disk::Real);
+    }
+
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_a_mark_of_an_older_build_is_never_above_the_end() {
+        a_mark_of_an_older_build_is_never_too_high(Disk::Real);
+    }
+}

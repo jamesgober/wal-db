@@ -40,6 +40,9 @@ pub(crate) struct Commit {
     cond: Condvar,
     /// See [`MARK_EVERY`]; smaller in tests.
     mark_every: u64,
+    /// The mark is moved at every sync, and a sync whose mark cannot be
+    /// written fails: no acknowledged record ever lies past the mark.
+    exact: bool,
 }
 
 #[derive(Debug)]
@@ -112,7 +115,23 @@ impl Commit {
             }),
             cond: Condvar::new(),
             mark_every: MARK_EVERY,
+            exact: false,
         }
+    }
+
+    /// With `exact`, the same with the store's mark moved at every sync.
+    pub(crate) fn marking_exactly(self, exact: bool) -> Self {
+        Commit { exact, ..self }
+    }
+
+    /// Flush the store and, when the mark is kept exact, move it from
+    /// `marked` to `end`.
+    fn flush<S: WalStore>(&self, store: &S, marked: u64, end: u64) -> Result<()> {
+        store.sync()?;
+        if self.exact && end != marked {
+            store.mark_synced_exactly(end)?;
+        }
+        Ok(())
     }
 
     /// The same, telling the store how far it is synced every `mark_every`
@@ -165,8 +184,8 @@ impl Commit {
     /// completions and clearing a poison. `last` is where the record that
     /// now ends the log starts.
     ///
-    /// A failed flush is not cleared: only a reopen does that, so after one the
-    /// durable watermark can move down here but never up.
+    /// A failed flush is not cleared: only a reopen does that. The durable
+    /// watermark moves down here and never up.
     ///
     /// Used by truncation, which requires exclusive access: no append or sync may
     /// be in flight, so there is nothing to race with and no waiter to strand.
@@ -174,11 +193,9 @@ impl Commit {
         let mut state = self.lock();
         state.committed = offset;
         state.last = last;
-        state.durable = if state.flush_failed {
-            state.durable.min(offset)
-        } else {
-            offset
-        };
+        // Not up, either: the kept records may never have been flushed, and
+        // `sync_now` says so once they are.
+        state.durable = state.durable.min(offset);
         state.pending.clear();
         state.poison = None;
         // The store lowers its own mark before it cuts below it.
@@ -209,17 +226,23 @@ impl Commit {
     /// handle, as in [`sync_to`](Self::sync_to); after an earlier failure it
     /// fails at once.
     pub(crate) fn sync_now<S: WalStore>(&self, store: &S) -> Result<()> {
-        let changes = {
+        let (changes, marked, end) = {
             let state = self.lock();
             if state.flush_failed {
                 return Err(failed());
             }
-            state.changes
+            (state.changes, state.marked, state.committed)
         };
-        let result = store.sync();
+        let result = self.flush(store, marked, end);
         let mut state = self.lock();
         match result {
-            Ok(()) => state.flushed = state.flushed.max(changes),
+            Ok(()) => {
+                state.flushed = state.flushed.max(changes);
+                state.durable = state.durable.max(end);
+                if self.exact {
+                    state.marked = end;
+                }
+            }
             Err(_) => state.flush_failed = true,
         }
         result
@@ -263,10 +286,11 @@ impl Commit {
                 state.syncing = true;
                 let flush_to = state.committed;
                 let changes = state.changes;
-                let mark = flush_to.saturating_sub(state.marked) >= self.mark_every;
+                let marked = state.marked;
+                let mark = !self.exact && flush_to.saturating_sub(marked) >= self.mark_every;
                 drop(state);
 
-                let result = store.sync();
+                let result = self.flush(store, marked, flush_to);
                 if mark && result.is_ok() {
                     // Still the only thread flushing. If the mark cannot be
                     // written it stays where it was, which is safe: the next
@@ -284,7 +308,7 @@ impl Commit {
                         if state.flushed < changes {
                             state.flushed = changes;
                         }
-                        if mark {
+                        if mark || self.exact {
                             state.marked = flush_to;
                         }
                         self.cond.notify_all();

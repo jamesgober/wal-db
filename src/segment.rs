@@ -20,7 +20,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
+        Arc, Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -29,7 +29,7 @@ use crate::{
     disk::{self as fs, File, OpenOptions},
     error::{Result, WalError},
     store::{
-        WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
+        SyncedMark, WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
         pwrite_zeros, sync_dir,
     },
 };
@@ -49,8 +49,21 @@ const HEAD_TMP_FILE: &str = "head.tmp";
 const HEAD_FILE_LEN: usize = 12;
 /// Name of the file that records how far the log is known to be on stable
 /// storage (since 1.6): the same 12 bytes as the head marker. It is a lower
-/// bound, written in place and flushed. Readers before 1.6 ignore it.
+/// bound, written in place and flushed. Readers before 1.6 ignore it. An
+/// exact mark (since 1.9) is two markers, [`NOT_AN_END`] and then the offset.
 const SYNCED_FILE: &str = "synced";
+/// The first marker of an exact mark, the one a build from 1.6 to 1.8 reads.
+/// It is true (the log's first byte is on the disk, or is written again with
+/// the block it shares with the second), and it is never where a log ends,
+/// since a frame is at least 8 bytes. Such a build writes the end of the log
+/// over it at every open, before it appends anything, and what it leaves is
+/// then no exact mark.
+const NOT_AN_END: u64 = 1;
+/// The `synced` file is filled with zeros up to this length when it gets its
+/// first exact mark. NTFS keeps a file of a few hundred bytes in its own file
+/// table, and a flush of one took twice as long as a flush of a file with a
+/// cluster of its own. Nothing reads the zeros.
+const SYNCED_FILE_LEN: usize = 4096;
 /// Name of the file that records the segment size the log was written with
 /// (since 1.4). Readers before 1.4 ignore it.
 const META_FILE: &str = "meta";
@@ -83,7 +96,8 @@ const WIPED_START: [u8; 8] = *b"\xffWIPED\xff\xff";
 /// stable storage. A log opened over the store writes again, and flushes,
 /// only what lies past that mark (see [`WalStore::synced_to`]); the log moves
 /// the mark up as syncs complete, and the store lowers it before it cuts the
-/// log below it.
+/// log below it. Under [`OpenPolicy::CutUnsynced`](crate::OpenPolicy::CutUnsynced)
+/// the mark moves at every sync.
 ///
 /// # Examples
 ///
@@ -130,6 +144,16 @@ pub struct SegmentedStore {
     /// The offset below which every byte is known to be on stable storage:
     /// what the `synced` file holds, or 0 without one.
     synced: AtomicU64,
+    /// The mark in the `synced` file is an exact one.
+    exact: AtomicBool,
+    /// A write of the mark failed, so the file may hold another mark than
+    /// `synced` says.
+    mark_unsure: AtomicBool,
+    /// The mark the store was opened with.
+    opened_with: SyncedMark,
+    /// The `synced` file, kept open once an exact mark was written: such a
+    /// mark is written at every sync.
+    mark_file: Mutex<Option<File>>,
 }
 
 /// One open segment file and whether it holds bytes written since its last
@@ -248,7 +272,11 @@ impl SegmentedStore {
         let total_len = files_end.max(head);
         // How far the log is known to be on the disk. Without a mark, or
         // with a damaged one, nothing is.
-        let synced = read_marker(&dir, SYNCED_FILE, "reading the synced mark")?.unwrap_or(0);
+        let opened_with = read_synced_file(&dir)?;
+        let synced = match opened_with {
+            SyncedMark::AtLeast(offset) | SyncedMark::Exact(offset) => offset,
+            SyncedMark::None => 0,
+        };
 
         // Flush every segment before recovery reads it, and keep the handles.
         let mut segments = HashMap::with_capacity(found.len());
@@ -273,6 +301,10 @@ impl SegmentedStore {
             secure_delete: false,
             wipe_from: AtomicU64::new(lowest.saturating_mul(segment_size)),
             synced: AtomicU64::new(synced),
+            exact: AtomicBool::new(matches!(opened_with, SyncedMark::Exact(_))),
+            mark_unsure: AtomicBool::new(false),
+            opened_with,
+            mark_file: Mutex::new(None),
         })
     }
 
@@ -462,6 +494,25 @@ impl SegmentedStore {
         )
     }
 
+    /// Set the mark to `offset`, durably, unless the file is known to hold
+    /// that mark already. An exact mark is always written: one found at open
+    /// may have reached the cache and not the disk.
+    fn set_mark(&self, offset: u64, exact: bool) -> Result<()> {
+        if !exact
+            && !self.exact.load(Ordering::Acquire)
+            && !self.mark_unsure.load(Ordering::Acquire)
+            && self.synced.load(Ordering::Acquire) == offset
+        {
+            return Ok(());
+        }
+        self.mark_unsure.store(true, Ordering::Release);
+        self.write_synced_file(offset, exact)?;
+        self.synced.store(offset, Ordering::Release);
+        self.exact.store(exact, Ordering::Release);
+        self.mark_unsure.store(false, Ordering::Release);
+        Ok(())
+    }
+
     /// Record, durably, that every byte below `offset` is on stable storage.
     ///
     /// Written in place and flushed, not through a rename: a mark that is
@@ -469,22 +520,58 @@ impl SegmentedStore {
     /// rename is not durable on every platform when it returns. A write torn
     /// by a power loss fails the checksum and reads as no mark at all, which
     /// only makes the next open write the whole log again.
-    fn write_synced_file(&self, offset: u64) -> Result<()> {
+    ///
+    /// An exact mark is written as one piece of 24 bytes at the start of the
+    /// file, so inside one sector of the disk. The first one of an open brings
+    /// the zeros up to [`SYNCED_FILE_LEN`] with it if they are not there.
+    fn write_synced_file(&self, offset: u64, exact: bool) -> Result<()> {
         let what = "writing the synced mark";
+        if exact {
+            let mut bytes = [0u8; SYNCED_FILE_LEN];
+            let mut len = 2 * HEAD_FILE_LEN;
+            bytes[..HEAD_FILE_LEN].copy_from_slice(&marker(NOT_AN_END));
+            bytes[HEAD_FILE_LEN..len].copy_from_slice(&marker(offset));
+            let mut kept = self
+                .mark_file
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let file = match kept.take() {
+                Some(file) => file,
+                None => {
+                    let file = self.open_synced_file().map_err(|e| WalError::io(what, e))?;
+                    let found = file.metadata().map_err(|e| WalError::io(what, e))?.len();
+                    if found < SYNCED_FILE_LEN as u64 {
+                        len = SYNCED_FILE_LEN;
+                    }
+                    file
+                }
+            };
+            pwrite_all(&file, 0, &bytes[..len]).map_err(|e| WalError::io(what, e))?;
+            #[cfg(test)]
+            steps::fail_if_asked().map_err(|e| WalError::io(what, e))?;
+            durable_sync(&file).map_err(|e| WalError::io(what, e))?;
+            *kept = Some(file);
+            return Ok(());
+        }
+        let file = self.open_synced_file().map_err(|e| WalError::io(what, e))?;
+        pwrite_all(&file, 0, &marker(offset)).map_err(|e| WalError::io(what, e))?;
+        #[cfg(test)]
+        steps::fail_if_asked().map_err(|e| WalError::io(what, e))?;
+        durable_sync(&file).map_err(|e| WalError::io(what, e))
+    }
+
+    /// Open the `synced` file, making it if it is not there. A new name is
+    /// left to the next sync, which flushes the directory.
+    fn open_synced_file(&self) -> io::Result<File> {
         let path = self.dir.join(SYNCED_FILE);
-        let created = fs::metadata(&path).is_err();
-        let file = OpenOptions::new()
+        if fs::metadata(&path).is_err() {
+            self.dir_dirty.store(true, Ordering::Release);
+        }
+        OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)
-            .map_err(|e| WalError::io(what, e))?;
-        pwrite_all(&file, 0, &marker(offset)).map_err(|e| WalError::io(what, e))?;
-        durable_sync(&file).map_err(|e| WalError::io(what, e))?;
-        if created {
-            self.dir_dirty.store(true, Ordering::Release);
-        }
-        Ok(())
     }
 }
 
@@ -653,21 +740,38 @@ fn read_head_file(dir: &Path) -> Result<Option<u64>> {
 /// absent, too short, or fails its checksum.
 fn read_marker(dir: &Path, name: &str, what: &'static str) -> Result<Option<u64>> {
     match fs::read(dir.join(name)) {
-        Ok(bytes) if bytes.len() >= HEAD_FILE_LEN => {
-            let offset = u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ]);
-            let stored = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-            if crate::crc::crc32c(&bytes[..8]) == stored {
-                Ok(Some(offset))
-            } else {
-                Ok(None)
-            }
-        }
-        Ok(_) => Ok(None),
+        Ok(bytes) => Ok(parse_marker(&bytes)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(WalError::io(what, error)),
     }
+}
+
+/// The offset in the [`marker`] at the start of `bytes`, if one is there and
+/// its checksum matches.
+fn parse_marker(bytes: &[u8]) -> Option<u64> {
+    let (offset, rest) = bytes.split_first_chunk::<8>()?;
+    let (stored, _) = rest.split_first_chunk::<4>()?;
+    (crate::crc::crc32c(offset) == u32::from_le_bytes(*stored))
+        .then_some(u64::from_le_bytes(*offset))
+}
+
+/// The mark in the `synced` file of `dir`.
+fn read_synced_file(dir: &Path) -> Result<SyncedMark> {
+    let bytes = match fs::read(dir.join(SYNCED_FILE)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SyncedMark::None),
+        Err(error) => return Err(WalError::io("reading the synced mark", error)),
+    };
+    Ok(match parse_marker(&bytes) {
+        None => SyncedMark::None,
+        Some(NOT_AN_END) => bytes
+            .get(HEAD_FILE_LEN..)
+            .and_then(parse_marker)
+            .map_or(SyncedMark::None, SyncedMark::Exact),
+        // Whatever follows is what an exact mark left behind: the build that
+        // wrote this one does not move it at every sync.
+        Some(offset) => SyncedMark::AtLeast(offset),
+    })
 }
 
 impl WalStore for SegmentedStore {
@@ -738,9 +842,12 @@ impl WalStore for SegmentedStore {
     fn truncate(&self, len: u64) -> Result<()> {
         // The mark comes down first, and is on the disk before anything is
         // cut: whatever is written past the cut afterwards is not durable
-        // until a sync says so, and the mark must not say it is.
-        if len < self.synced.load(Ordering::Acquire) {
-            self.mark_synced(len)?;
+        // until a sync says so, and the mark must not say it is. An exact mark
+        // stays one, and no mark goes up here: if the power goes before the
+        // cut is made, the next open has to come to the same answer.
+        let synced = self.synced.load(Ordering::Acquire);
+        if len < synced || self.mark_unsure.load(Ordering::Acquire) {
+            self.set_mark(len.min(synced), self.exact.load(Ordering::Acquire))?;
             #[cfg(test)]
             steps::note(steps::Step::MarkLowered(len));
         }
@@ -909,11 +1016,15 @@ impl WalStore for SegmentedStore {
     }
 
     fn mark_synced(&self, offset: u64) -> Result<()> {
-        if self.synced.load(Ordering::Acquire) != offset {
-            self.write_synced_file(offset)?;
-            self.synced.store(offset, Ordering::Release);
-        }
-        Ok(())
+        self.set_mark(offset, false)
+    }
+
+    fn synced_mark(&self) -> Result<SyncedMark> {
+        Ok(self.opened_with)
+    }
+
+    fn mark_synced_exactly(&self, offset: u64) -> Result<()> {
+        self.set_mark(offset, true)
     }
 }
 
@@ -984,7 +1095,7 @@ mod steps {
         static FAIL_NEXT_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    /// Make the next flush of a small file (`meta`, `head`) on this thread
+    /// Make the next flush of a small file (`meta`, `head`, `synced`) on this thread
     /// fail, once. A new log's open writes `meta` after it has made the
     /// directory, so this is an open that fails with the directory in place.
     pub(super) fn fail_the_next_small_file_flush() {
@@ -1702,5 +1813,145 @@ mod tests {
         store.truncate(40).unwrap();
         assert!(!steps::take().contains(&Step::MarkLowered(40)));
         assert_eq!(store.synced_to().unwrap(), 20);
+    }
+
+    /// The raw `synced` file of `dir`.
+    fn synced_bytes(dir: &Path) -> Vec<u8> {
+        std::fs::read(dir.join(SYNCED_FILE)).unwrap()
+    }
+
+    #[test]
+    fn test_an_exact_mark_reads_back_and_shows_older_builds_a_mark_of_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 64).unwrap();
+        assert_eq!(store.synced_mark().unwrap(), SyncedMark::None);
+        store.write_at(0, &[7; 40]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced_exactly(40).unwrap();
+        let bytes = synced_bytes(dir.path());
+        assert_eq!(bytes[..12], marker(1));
+        assert_eq!(bytes[12..24], marker(40));
+        assert_eq!(bytes[24..], [0; SYNCED_FILE_LEN - 24]);
+        drop(store);
+        let store = SegmentedStore::open(dir.path(), 64).unwrap();
+        assert_eq!(store.synced_mark().unwrap(), SyncedMark::Exact(40));
+        assert_eq!(store.synced_to().unwrap(), 40);
+    }
+
+    /// What 1.6 to 1.8 write over an exact mark, and a mark torn at any byte.
+    #[test]
+    fn test_only_a_whole_exact_mark_is_taken_as_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(SYNCED_FILE);
+        let exact = [marker(1), marker(40)].concat();
+        for end in [0u64, 8, 40, 41] {
+            let mut bytes = exact.clone();
+            bytes[..12].copy_from_slice(&marker(end));
+            std::fs::write(&path, &bytes).unwrap();
+            assert_eq!(
+                read_synced_file(dir.path()).unwrap(),
+                SyncedMark::AtLeast(end)
+            );
+        }
+        let next = [marker(1), marker(1_000_000_007)].concat();
+        for torn in 1..24 {
+            let mut bytes = exact.clone();
+            bytes[..torn].copy_from_slice(&next[..torn]);
+            std::fs::write(&path, &bytes).unwrap();
+            let want = match torn {
+                // The first twelve bytes are the same in both.
+                1..=12 => SyncedMark::Exact(40),
+                _ => SyncedMark::None,
+            };
+            assert_eq!(read_synced_file(dir.path()).unwrap(), want, "{torn} bytes");
+            std::fs::write(&path, &exact[..torn]).unwrap();
+            assert_eq!(
+                read_synced_file(dir.path()).unwrap(),
+                SyncedMark::None,
+                "{torn} bytes and no more"
+            );
+        }
+    }
+
+    /// The file can hold the new mark and the store not know: the write went
+    /// through and its flush failed. A cut then lowers it all the same.
+    #[test]
+    fn test_a_cut_lowers_a_mark_whose_flush_had_failed() {
+        for exact in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SegmentedStore::open(dir.path(), 64).unwrap();
+            let mark = |offset| {
+                if exact {
+                    store.mark_synced_exactly(offset)
+                } else {
+                    store.mark_synced(offset)
+                }
+            };
+            store.write_at(0, &[7; 100]).unwrap();
+            store.sync().unwrap();
+            mark(20).unwrap();
+            steps::fail_the_next_small_file_flush();
+            assert!(mark(100).is_err());
+            store.truncate(40).unwrap();
+            // Down to what was known before, never up to the cut.
+            let want = if exact {
+                SyncedMark::Exact(20)
+            } else {
+                SyncedMark::AtLeast(20)
+            };
+            assert_eq!(read_synced_file(dir.path()).unwrap(), want);
+        }
+    }
+
+    /// If the power goes between the mark and the cut, the next open has to
+    /// come to the same answer, so an exact mark stays one.
+    #[test]
+    fn test_a_cut_below_an_exact_mark_leaves_an_exact_mark() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 64).unwrap();
+        store.write_at(0, &[7; 100]).unwrap();
+        store.sync().unwrap();
+        store.mark_synced_exactly(100).unwrap();
+        store.truncate(40).unwrap();
+        assert_eq!(read_synced_file(dir.path()).unwrap(), SyncedMark::Exact(40));
+    }
+
+    /// The mark an open finds may have reached the cache and not the disk: a
+    /// process can end between its write and its flush.
+    #[test]
+    fn test_an_exact_mark_is_written_again_when_it_is_the_one_found() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let store = SegmentedStore::open(dir.path(), 64).unwrap();
+            steps::fail_the_next_small_file_flush();
+            assert!(store.mark_synced_exactly(0).is_err());
+            store.mark_synced_exactly(0).unwrap();
+        }
+    }
+
+    /// The name of the mark's file is flushed at open, before anything can be
+    /// appended: the first sync finds no name left to flush.
+    #[test]
+    fn test_an_open_flushes_the_name_of_the_mark_it_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::WalConfig::new().with_open_policy(crate::OpenPolicy::CutUnsynced);
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        assert!(dir_flushes::take().contains(&dir.path().to_path_buf()));
+        wal.sync().unwrap();
+        assert_eq!(dir_flushes::take(), Vec::<PathBuf>::new());
+    }
+
+    /// A mark that fails fails the sync, and nothing is acknowledged after it.
+    #[test]
+    fn test_a_sync_whose_mark_fails_fails_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::WalConfig::new().with_open_policy(crate::OpenPolicy::CutUnsynced);
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        let _ = wal.append_and_sync(b"one").unwrap();
+        let _ = wal.append(b"two").unwrap();
+        steps::fail_the_next_small_file_flush();
+        assert!(wal.sync().is_err());
+        assert!(wal.sync().is_err(), "a retry must not acknowledge it");
+        assert!(wal.append_and_sync(b"three").is_err());
     }
 }

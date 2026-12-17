@@ -18,6 +18,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.9.0] - 2026-12-16
+
+A power loss in the middle of a group commit no longer has to stop the log from
+opening, and a sync after a failed truncation no longer says a record is safe
+when it was never flushed. The new policy is opt-in. Without it nothing on disk
+changes.
+
+### Added
+
+- **`OpenPolicy::CutUnsynced`**, for segmented logs. Every sync also writes and
+  flushes a small mark that says how far the log is synced. At open, damage past
+  the mark is cut, since nothing there was acknowledged, and damage below it is
+  refused, also when it is the last record or when the log ends below the mark.
+  `Strict` refuses a log whose last group was torn with a later record whole;
+  this policy opens it.
+  - **What it costs:** one more small write and flush for each flush of the log,
+    so a commit took about 1.4 times as long on a Linux runner and twice as long
+    on a Windows one. `docs/BENCHMARKS.md` has the numbers.
+  - **What it writes:** the `synced` file holds 24 bytes instead of 12, filled
+    with zeros up to 4 KiB. The log's own bytes do not change.
+  - **Going back** to 1.6, 1.7 or 1.8 works. The first open there writes the whole
+    log to the disk again, once. **A wal-db older than 1.6 must not open such a
+    log:** it ignores the mark, and a later open under this policy could cut
+    records the old version had acknowledged.
+  - The first open under the policy after an older version or another policy wrote
+    to the log treats it as `Strict` does.
+- `WalStore::synced_mark` and `WalStore::mark_synced_exactly`, both with defaults,
+  and `SyncedMark`, for stores that want to support the policy.
+- `cargo bench --bench commit_mark`: commit latency with and without the mark.
+
+### Fixed
+
+- **After a failed `truncate_after`, the next `sync` could return `Ok` for a record
+  that was never flushed.** The truncation counted the records it kept as durable
+  before its own flush. When that flush failed, a later `sync` had nothing left to
+  do and said so. It now returns the error, as the docs always said. Under every
+  policy; present since 1.4.0.
+- A cut of the log now also lowers the `synced` mark when an earlier write of the
+  mark had failed. The file could keep a mark above the end of the log.
+
+---
+
 ## [1.8.2] - 2026-12-16
 
 One more state a power loss can leave at the start of a log now opens, and the
@@ -1057,7 +1099,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.8.2...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.9.0...HEAD
+[1.9.0]: https://github.com/jamesgober/wal-db/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/jamesgober/wal-db/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/jamesgober/wal-db/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/jamesgober/wal-db/compare/v1.7.0...v1.8.0

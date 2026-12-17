@@ -78,9 +78,83 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Power cuts at every point
-        run: cargo test --test crash
+        run: cargo test --release --test crash --test crash_cut_unsynced -- --nocapture
         env:
           RUSTFLAGS: ${{ matrix.cfg }}
+
+  # The same on a real file system over dm-log-writes, with the crate built as
+  # it ships. `older` is the published version that writes to the log between
+  # two opens under `OpenPolicy::CutUnsynced`. Without the module there is
+  # nothing to test, and the job fails instead of passing by skipping.
+  crash-fs:
+    name: Crash (${{ matrix.fs }}, with ${{ matrix.older }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        fs: [ext4, xfs]
+        older: ["1.8.2"]
+        include:
+          - { fs: ext4, older: "1.6.0" }
+          - { fs: ext4, older: "1.6.1" }
+          - { fs: ext4, older: "1.6.2" }
+          - { fs: ext4, older: "1.7.0" }
+          - { fs: ext4, older: "1.8.0" }
+          - { fs: ext4, older: "1.8.1" }
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test against ${{ matrix.older }}
+        run: |
+          set -eu
+          sed -i -E 's/^(wal-db-1-8 .*version = "=)[0-9.]+/\1${{ matrix.older }}/' Cargo.toml
+          grep -q '^wal-db-1-8 .*"=${{ matrix.older }}"' Cargo.toml
+      - name: Build the tests
+        run: cargo test --test cut_unsynced --test crash_cut_unsynced --no-run
+      - name: The dm-log-writes module
+        run: |
+          set -eu
+          sudo timeout 300 apt-get update -qq || true
+          if [ "${{ matrix.fs }}" = xfs ]; then
+            sudo timeout 600 apt-get install -y -qq xfsprogs
+          fi
+          if ! sudo modprobe dm-log-writes; then
+            sudo timeout 600 apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe dm-log-writes
+          fi
+          sudo dmsetup targets | grep '^log-writes'
+      - name: Back and forth between the two versions
+        run: cargo test --test cut_unsynced
+      - name: Power cuts at every point
+        run: |
+          set -euo pipefail
+          sudo mkdir -p /mnt/wal
+          filter=""
+          if [ "${{ matrix.older }}" != 1.8.2 ]; then filter=older_build; fi
+          WAL_CRASH_FS=${{ matrix.fs }} WAL_CRASH_WORK="$RUNNER_TEMP/wal" WAL_CRASH_MNT=/mnt/wal \
+            cargo test --test crash_cut_unsynced -- --ignored --test-threads=1 --nocapture $filter \
+            2>&1 | tee "$RUNNER_TEMP/crash.log"
+          grep -qE "test result: ok. [1-9][0-9]* passed; 0 failed" "$RUNNER_TEMP/crash.log"
+
+  # Not a gate: a runner's disk is too noisy for one. The numbers are for
+  # reading, next to those in docs/BENCHMARKS.md.
+  commit-mark:
+    name: Commit latency (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: With and without the mark at every sync
+        run: cargo bench --bench commit_mark
+        env:
+          WAL_ROUNDS: "40"
 
   fuzz:
     name: Fuzz (recovery)
