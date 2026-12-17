@@ -1116,6 +1116,15 @@ Choosing the policy is the whole setting. It decides how the log opens and turns
 the mark at every sync. A sync whose mark cannot be written or flushed fails, and the
 handle stops, as for a failed flush of the records.
 
+**Whether you need it** depends on how many threads append. With several, a flush for
+one record also takes a later record whose neighbour below is still being written, and
+a power loss right then leaves a log that `Strict` refuses. In the tests that happens
+on ext4 and XFS without help, though seldom. With one thread that appends a group and
+syncs it, it also takes the kernel writing the later pages of the group on its own,
+before the first one, and another file being flushed in between. Forced, that gives the
+same hole on both file systems. Not forced, `Strict` refused none of about 69,000
+states. No NTFS or APFS volume was tested this way.
+
 **The log opens as under `Strict`** whenever the mark does not prove where the
 acknowledged records end:
 

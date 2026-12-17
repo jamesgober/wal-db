@@ -117,9 +117,8 @@ jobs:
         run: |
           set -eu
           sudo timeout 300 apt-get update -qq || true
-          if [ "${{ matrix.fs }}" = xfs ]; then
-            sudo timeout 600 apt-get install -y -qq xfsprogs
-          fi
+          # For XFS, and for `xfs_io` on ext4 too.
+          sudo timeout 600 apt-get install -y -qq xfsprogs
           if ! sudo modprobe dm-log-writes; then
             sudo timeout 600 apt-get install -y -qq "linux-modules-extra-$(uname -r)" || true
             sudo modprobe dm-log-writes

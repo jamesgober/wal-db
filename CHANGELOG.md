@@ -12,6 +12,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- The docs say when `OpenPolicy::CutUnsynced` is needed: mostly when several
+  threads append. The crash tests now tear a group on real ext4 and XFS.
+
 ### Fixed
 
 ### Security
