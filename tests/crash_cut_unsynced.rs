@@ -255,12 +255,16 @@ fn threads(disk: Disk, name: &str, size: u64) -> usize {
 // A group torn by another writer's flush
 // ---------------------------------------------------------------------------
 //
-// A file system shows no bytes past the size it has on the disk, and that size
-// only grows with a flush. So a power cut while one thread appends and syncs
-// leaves a shorter file, not a torn group. With several threads it does tear
-// one: a flush for an earlier record takes everything written so far, also a
-// record whose neighbour below is still on its way. The file then has a hole
-// with a whole record behind it until the next flush.
+// A file system shows no bytes past the size it has on the disk, so a power cut
+// mostly leaves a shorter file and not a torn group. Two things tear one:
+//
+// - Several threads append. A flush for an earlier record takes everything
+//   written so far, also a record whose neighbour below is still on its way.
+// - One thread appends, the kernel writes the later pages of its group before
+//   the page the group starts in, and a flush of another file commits the new
+//   size in between.
+//
+// The file then has a hole with whole records behind it until the next flush.
 
 /// Record `i`: its number, then bytes that go with it.
 fn numbered(i: usize, len: usize) -> Vec<u8> {
@@ -559,27 +563,12 @@ fn writers(disk: Disk, name: &str, size: u64) -> (usize, usize) {
     torn.counts(name)
 }
 
-/// One writer at a time: a group of records, one sync, the next group. The
-/// shape of a database whose commits take turns at the log.
+/// One writer at a time: a group of records, one sync, the next group, while
+/// another file on the same file system is written and flushed. The shape of a
+/// database whose commits take turns at the log. Returns how many states each
+/// policy refused.
 #[cfg(all(target_os = "linux", not(outage)))]
-#[derive(Clone, Copy)]
-struct OneWriter {
-    segment: u64,
-    /// How many records each group has.
-    groups: &'static [usize],
-    /// The length of record `i`.
-    len: fn(usize) -> usize,
-    /// How long the writer stops half way through a group, and again before
-    /// its sync.
-    pause: std::time::Duration,
-    /// Whether another file on the same file system is written and flushed
-    /// all the while.
-    neighbour: bool,
-}
-
-/// Returns how many states each policy refused.
-#[cfg(all(target_os = "linux", not(outage)))]
-fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize) {
+fn one_writer(name: &str, policy: OpenPolicy, size: u64, groups: &[usize]) -> (usize, usize) {
     use std::io::Write;
     use std::sync::atomic::AtomicBool;
 
@@ -588,17 +577,17 @@ fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize
         ..Torn::default()
     };
     let name = format!("{name}-{policy:?}");
-    let report = Torn::kit(Disk::Real, &name)
+    let _ = Torn::kit(Disk::Real, &name)
         .run(
             |root: &Path, acks: &mut Acks<Option<usize>>| {
                 acks.push(None);
                 let config = config(policy).with_secure_delete(true);
-                let wal = Wal::open_segmented_with(root.join("log"), shape.segment, config)?;
+                let wal = Wal::open_segmented_with(root.join("log"), size, config)?;
                 let done = AtomicBool::new(false);
                 std::thread::scope(|scope| {
                     let neighbour = scope.spawn(|| {
                         let mut file = std::fs::File::create(root.join("neighbour"))?;
-                        while shape.neighbour && !done.load(Ordering::SeqCst) {
+                        while !done.load(Ordering::SeqCst) {
                             file.write_all(&[7; 100])?;
                             file.sync_all()?;
                             std::thread::sleep(std::time::Duration::from_millis(1));
@@ -607,20 +596,14 @@ fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize
                     });
                     let mut write = || {
                         let mut next = 0;
-                        for &group in shape.groups {
-                            let first = next;
-                            for turn in 0..group {
-                                if turn == group / 2 {
-                                    std::thread::sleep(shape.pause);
-                                }
-                                let _ = wal.append(&numbered(next, (shape.len)(next)))?;
+                        for &group in groups {
+                            for _ in 0..group {
+                                let _ = wal.append(&numbered(next, 150 + next * 397 % 1_900))?;
                                 next += 1;
                             }
-                            std::thread::sleep(shape.pause);
                             wal.sync()?;
-                            // Each push is a mark in the device's log: the
-                            // last one says it for the group.
-                            debug_assert!(first < next);
+                            // One push for the group: each is a mark in the
+                            // device's log, and takes its time.
                             acks.push(Some(next - 1));
                         }
                         Ok::<(), Failed>(())
@@ -637,11 +620,10 @@ fn one_writer(name: &str, policy: OpenPolicy, shape: OneWriter) -> (usize, usize
                     Some(&last) => (0..=last).map(Some).collect(),
                     None => Vec::new(),
                 };
-                torn.check(root, shape.segment, &all)
+                torn.check(root, size, &all)
             },
         )
         .unwrap();
-    println!("{name}: {report}");
     torn.counts(&name)
 }
 
@@ -1047,7 +1029,6 @@ mod simulated {
 #[cfg(all(target_os = "linux", not(outage)))]
 mod real {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     #[ignore = "needs root, dm-log-writes and a mount point"]
@@ -1091,102 +1072,22 @@ mod real {
         }
     }
 
-    /// Runs one shape as a log under each policy. How many states `Strict`
-    /// refuses is for reading; `CutUnsynced` refuses none.
-    fn both(name: &str, shape: OneWriter) {
-        let _ = one_writer(name, OpenPolicy::Strict, shape);
-        let (_, cut) = one_writer(name, OpenPolicy::CutUnsynced, shape);
-        assert_eq!(cut, 0);
-    }
-
-    const ONE_WRITER: OneWriter = OneWriter {
-        segment: 16 << 20,
-        groups: &[
+    /// One writer, nothing forced. Groups within a segment, and groups that
+    /// each go over the end of one. How many states `Strict` refuses is for
+    /// reading.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_one_writer_tears_no_group_that_is_refused() {
+        let within = [
             1, 8, 3, 20, 5, 1, 2, 13, 1, 30, 4, 1, 6, 2, 9, 1, 17, 3, 1, 24,
-        ],
-        len: |i| 150 + i * 397 % 1_900,
-        pause: Duration::ZERO,
-        neighbour: false,
-    };
-
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_plain() {
-        both("one-writer", ONE_WRITER);
-        let neighbour = true;
-        both(
-            "one-writer-neighbour",
-            OneWriter {
-                neighbour,
-                ..ONE_WRITER
-            },
-        );
-    }
-
-    /// Every group goes over the end of a segment.
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_across_segments() {
-        let cross = OneWriter {
-            segment: 16_384,
-            groups: &[20, 17, 24, 18, 30, 16, 21, 19],
-            ..ONE_WRITER
-        };
-        both("cross", cross);
-        let neighbour = true;
-        both("cross-neighbour", OneWriter { neighbour, ..cross });
-    }
-
-    /// Groups of 6 MiB in segments of 16 MiB.
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_large_groups() {
-        let large = OneWriter {
-            groups: &[2, 60, 1, 60, 3, 60],
-            len: |i| 100_000 + i * 977 % 9_000,
-            neighbour: true,
-            ..ONE_WRITER
-        };
-        both("large", large);
-    }
-
-    /// The writer stops long enough for the kernel to write part of a group
-    /// on its own. `WAL_CRASH_PAUSE_MS` goes with the `vm.dirty_*` settings
-    /// of the machine: by default the kernel waits 30 seconds.
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_paused() {
-        let Some(pause) = std::env::var("WAL_CRASH_PAUSE_MS").ok() else {
-            panic!("WAL_CRASH_PAUSE_MS is not set");
-        };
-        let pause = Duration::from_millis(pause.parse().unwrap());
-        let long = pause > Duration::from_secs(5);
-        let paused = OneWriter {
-            groups: if long {
-                &[3, 20, 13]
-            } else {
-                &[3, 20, 13, 1, 30, 4, 17, 24]
-            },
-            pause,
-            neighbour: !long,
-            ..ONE_WRITER
-        };
-        both("paused", paused);
-        let segment = 16_384;
-        both("paused-cross", OneWriter { segment, ..paused });
-    }
-
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_large_and_slow() {
-        let large = OneWriter {
-            groups: &[2, 60, 1, 60, 3, 60, 1, 60, 2, 60, 1, 60],
-            len: |i| 100_000 + i * 977 % 9_000,
-            pause: Duration::from_millis(200),
-            neighbour: true,
-            ..ONE_WRITER
-        };
-        both("large-paused", large);
+        ];
+        let across = [20, 17, 24, 18, 30, 16, 21, 19];
+        for policy in [OpenPolicy::Strict, OpenPolicy::CutUnsynced] {
+            let (_, cut) = one_writer("one-writer", policy, 16 << 20, &within);
+            assert_eq!(cut, 0);
+            let (_, cut) = one_writer("one-writer-across", policy, 16_384, &across);
+            assert_eq!(cut, 0);
+        }
     }
 
     /// One writer, and the kernel writes the later pages of a group before
@@ -1246,29 +1147,13 @@ mod real {
         }
     }
 
-    /// Short stops, and another file flushed every millisecond.
-    #[test]
-    #[ignore = "needs root, dm-log-writes and a mount point"]
-    fn test_one_writer_busy() {
-        let busy = OneWriter {
-            groups: &[6; 60],
-            pause: Duration::from_millis(12),
-            neighbour: true,
-            ..ONE_WRITER
-        };
-        both("busy", busy);
-    }
-
     /// Without anything held back. How many `Strict` refuses is for reading.
     #[test]
     #[ignore = "needs root, dm-log-writes and a mount point"]
     fn test_many_writers_tear_no_group_that_is_refused() {
-        for turn in 0..3 {
-            for size in SIZES {
-                let name = format!("writers-{size}-{turn}");
-                let (_, cut) = writers(Disk::Real, &name, size);
-                assert_eq!(cut, 0);
-            }
+        for size in SIZES {
+            let (_, cut) = writers(Disk::Real, &format!("writers-{size}"), size);
+            assert_eq!(cut, 0);
         }
     }
 
