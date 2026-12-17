@@ -28,11 +28,11 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use outage::{Acks, Budget, Outage, Report};
-use wal_db::{Lsn, OpenPolicy, Wal, WalConfig, WalError, WalStore};
+use wal_db::{Lsn, OpenPolicy, SegmentedStore, SyncedMark, Wal, WalConfig, WalError, WalStore};
 
 type Failed = Box<dyn std::error::Error + Send + Sync>;
 
@@ -252,6 +252,290 @@ fn threads(disk: Disk, name: &str, size: u64) -> usize {
 }
 
 // ---------------------------------------------------------------------------
+// A group torn by another writer's flush
+// ---------------------------------------------------------------------------
+//
+// A file system shows no bytes past the size it has on the disk, and that size
+// only grows with a flush. So a power cut while one thread appends and syncs
+// leaves a shorter file, not a torn group. With several threads it does tear
+// one: a flush for an earlier record takes everything written so far, also a
+// record whose neighbour below is still on its way. The file then has a hole
+// with a whole record behind it until the next flush.
+
+/// The record sizes of the tests below: small ones and ones of many pages.
+fn mixed(i: usize) -> Vec<u8> {
+    vec![i as u8 + 1; [300, 21_000, 90, 5_000, 700, 60_000][i % 6] + i]
+}
+
+/// What one run found.
+#[derive(Debug, Default)]
+struct Torn {
+    /// States checked, those of a second cut during the open included.
+    states: AtomicUsize,
+    /// Those that `Strict` refuses, in a copy.
+    strict: AtomicUsize,
+    /// Those that `CutUnsynced` refuses.
+    cut: AtomicUsize,
+}
+
+impl Torn {
+    /// Fewer states on the simulated disk: the records are long, and each
+    /// state is copied to a real one.
+    fn kit(disk: Disk, name: &str) -> Outage {
+        match disk {
+            Disk::Simulated { .. } => disk
+                .kit(name)
+                .budget(Budget::new(4, 800))
+                .without_recovery_crashes(),
+            Disk::Real => disk.kit(name),
+        }
+    }
+
+    /// Opens one state under both policies. Under `CutUnsynced` no record in
+    /// `acks` may be missing.
+    fn check(&self, root: &Path, size: u64, acks: &[Option<usize>]) -> Result<(), String> {
+        let add = |count: &AtomicUsize| {
+            let _ = count.fetch_add(1, Ordering::SeqCst);
+        };
+        let dir = root.join("log");
+        add(&self.states);
+        if outage::fs::exists(&dir).map_err(|e| e.to_string())? {
+            let copy = tempfile::tempdir().map_err(|e| e.to_string())?;
+            for file in outage::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+                let file = file.map_err(|e| e.to_string())?;
+                let to = copy.path().join(file.file_name());
+                outage::fs::read(file.path())
+                    .and_then(|bytes| std::fs::write(to, bytes))
+                    .map_err(|e| e.to_string())?;
+            }
+            match Wal::open_segmented_with(copy.path(), size, config(OpenPolicy::Strict)) {
+                Ok(_) => {}
+                Err(WalError::Corruption { .. }) => add(&self.strict),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        let wal = match Wal::open_segmented_with(&dir, size, config(OpenPolicy::CutUnsynced)) {
+            Ok(wal) => wal,
+            Err(WalError::Corruption { .. }) => {
+                add(&self.cut);
+                return Ok(());
+            }
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut found = BTreeSet::new();
+        for entry in wal.iter().map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let i = usize::from(entry.data()[0]) - 1;
+            if entry.data() != mixed(i) || !found.insert(i) {
+                return Err(format!(
+                    "record {i} is not what was written, or there twice"
+                ));
+            }
+        }
+        match acks.iter().flatten().find(|i| !found.contains(*i)) {
+            Some(i) => Err(format!("record {i} was acknowledged, {found:?} are left")),
+            None => Ok(()),
+        }
+    }
+
+    /// Prints the counts and returns how many states each policy refused.
+    fn counts(self, name: &str) -> (usize, usize) {
+        let (strict, cut) = (self.strict.into_inner(), self.cut.into_inner());
+        println!(
+            "{name}: {} states, Strict refused {strict}, CutUnsynced refused {cut}",
+            self.states.into_inner()
+        );
+        (strict, cut)
+    }
+}
+
+/// Where the threads of [`late`] are.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    Free,
+    /// The next flush waits.
+    FlushNext,
+    Flushing,
+    /// The next write waits.
+    WriteNext,
+    Writing,
+}
+
+#[derive(Default)]
+struct Gate {
+    turn: Mutex<Option<Turn>>,
+    moved: Condvar,
+}
+
+impl Gate {
+    fn set(&self, turn: Turn) {
+        *self.turn.lock().unwrap() = Some(turn);
+        self.moved.notify_all();
+    }
+
+    fn wait(&self, until: impl Fn(Turn) -> bool) {
+        let turn = self.turn.lock().unwrap();
+        drop(
+            self.moved
+                .wait_while(turn, |turn| !until(turn.unwrap_or(Turn::Free)))
+                .unwrap(),
+        );
+    }
+
+    /// If the turn is `from`, makes it `to` and waits until it is another.
+    fn stop(&self, from: Turn, to: Turn, until: impl Fn(Turn) -> bool) {
+        {
+            let mut turn = self.turn.lock().unwrap();
+            if *turn != Some(from) {
+                return;
+            }
+            *turn = Some(to);
+        }
+        self.moved.notify_all();
+        self.wait(until);
+    }
+}
+
+/// The store as it ships, with a write or a flush that takes its time.
+struct Late<'a> {
+    inner: SegmentedStore,
+    flush: &'a Gate,
+    write: &'a Gate,
+}
+
+impl WalStore for Late<'_> {
+    fn write_at(&self, offset: u64, bytes: &[u8]) -> wal_db::Result<()> {
+        self.write
+            .stop(Turn::WriteNext, Turn::Writing, |turn| turn == Turn::Free);
+        self.inner.write_at(offset, bytes)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> wal_db::Result<usize> {
+        self.inner.read_at(offset, buf)
+    }
+    fn truncate(&self, len: u64) -> wal_db::Result<()> {
+        self.inner.truncate(len)
+    }
+    fn sync(&self) -> wal_db::Result<()> {
+        self.flush
+            .stop(Turn::FlushNext, Turn::Flushing, |turn| turn == Turn::Free);
+        self.inner.sync()
+    }
+    fn len(&self) -> wal_db::Result<u64> {
+        self.inner.len()
+    }
+    fn synced_to(&self) -> wal_db::Result<u64> {
+        self.inner.synced_to()
+    }
+    fn mark_synced(&self, offset: u64) -> wal_db::Result<()> {
+        self.inner.mark_synced(offset)
+    }
+    fn synced_mark(&self) -> wal_db::Result<SyncedMark> {
+        self.inner.synced_mark()
+    }
+    fn mark_synced_exactly(&self, offset: u64) -> wal_db::Result<()> {
+        self.inner.mark_synced_exactly(offset)
+    }
+}
+
+/// Four times over: a thread appends a record and syncs it, and while that
+/// flush waits, a second thread is slow to write the next record and a third
+/// has written the ones after it. The flush takes those and not the slow one.
+/// Returns how many states each policy refused.
+fn late(disk: Disk, name: &str, size: u64) -> (usize, usize) {
+    let torn = Torn::default();
+    let _ = Torn::kit(disk, name)
+        .run(
+            |root: &Path, acks: &mut Acks<Option<usize>>| {
+                acks.push(None);
+                let (flush, write) = (Gate::default(), Gate::default());
+                let store = Late {
+                    inner: SegmentedStore::open(root.join("log"), size)?,
+                    flush: &flush,
+                    write: &write,
+                };
+                let wal = Wal::with_store_and_config(store, config(OpenPolicy::CutUnsynced))?;
+                for first in [0, 4, 8, 12] {
+                    let _ = std::thread::scope(|scope| {
+                        flush.set(Turn::FlushNext);
+                        let synced = scope.spawn(|| wal.append_and_sync(&mixed(first)));
+                        flush.wait(|turn| turn == Turn::Flushing);
+                        write.set(Turn::WriteNext);
+                        let slow = scope.spawn(|| wal.append(&mixed(first + 1)));
+                        write.wait(|turn| turn == Turn::Writing);
+                        let after = wal
+                            .append(&mixed(first + 2))
+                            .and_then(|_| wal.append(&mixed(first + 3)));
+                        flush.set(Turn::Free);
+                        let synced = synced.join().unwrap();
+                        if synced.is_ok() {
+                            acks.push(Some(first));
+                        }
+                        write.set(Turn::Free);
+                        let slow = slow.join().unwrap();
+                        synced.and(after).and(slow)
+                    })?;
+                    wal.sync()?;
+                    for i in first + 1..first + 4 {
+                        acks.push(Some(i));
+                    }
+                }
+                Ok::<(), Failed>(())
+            },
+            |root: &Path, acks: &[Option<usize>]| torn.check(root, size, acks),
+        )
+        .unwrap();
+    torn.counts(name)
+}
+
+/// The same with nothing held back: eight threads append records of mixed
+/// sizes and sync every second one. How often a flush tears a group is up to
+/// the scheduler. Returns how many states each policy refused.
+fn writers(disk: Disk, name: &str, size: u64) -> (usize, usize) {
+    const THREADS: usize = 8;
+    const EACH: usize = 12;
+    let torn = Torn::default();
+    let _ = Torn::kit(disk, name)
+        .run(
+            |root: &Path, acks: &mut Acks<Option<usize>>| {
+                acks.push(None);
+                let cut = config(OpenPolicy::CutUnsynced);
+                let wal = Wal::open_segmented_with(root.join("log"), size, cut)?;
+                let acks = Mutex::new(acks);
+                let start = std::sync::Barrier::new(THREADS);
+                std::thread::scope(|scope| {
+                    let running: Vec<_> = (0..THREADS)
+                        .map(|thread| {
+                            let (wal, acks, start) = (&wal, &acks, &start);
+                            scope.spawn(move || {
+                                let _ = start.wait();
+                                for turn in (0..EACH).step_by(2) {
+                                    let i = thread * EACH + turn;
+                                    let _ = wal.append(&mixed(i))?;
+                                    let _ = wal.append_and_sync(&mixed(i + 1))?;
+                                    let mut acks = acks.lock().unwrap();
+                                    acks.push(Some(i));
+                                    acks.push(Some(i + 1));
+                                }
+                                Ok::<(), WalError>(())
+                            })
+                        })
+                        .collect();
+                    for thread in running {
+                        thread.join().unwrap()?;
+                    }
+                    Ok::<(), Failed>(())
+                })
+            },
+            |root: &Path, acks: &[Option<usize>]| torn.check(root, size, acks),
+        )
+        .unwrap();
+    torn.counts(name)
+}
+
+/// The sizes of a segment in the two tests: many segments, and one.
+const SIZES: [u64; 2] = [16_384, 1 << 22];
+
+// ---------------------------------------------------------------------------
 // An older wal-db in between
 // ---------------------------------------------------------------------------
 
@@ -458,7 +742,6 @@ fn a_mark_of_an_older_build_is_never_too_high(disk: Disk) {
 #[cfg(outage)]
 mod simulated {
     use super::*;
-    use wal_db::{SegmentedStore, SyncedMark};
 
     const DISK: Disk = Disk::Simulated { block: 512 };
 
@@ -491,6 +774,16 @@ mod simulated {
             for size in [2_000, LARGE] {
                 assert_eq!(threads(DISK, &format!("threads-{size}-{turn}"), size), 0);
             }
+        }
+    }
+
+    #[test]
+    fn test_a_group_torn_by_another_writers_flush_is_cut() {
+        for size in SIZES {
+            let (strict, cut) = late(DISK, &format!("late-{size}"), size);
+            assert!(strict > 0 && cut == 0, "{strict} and {cut}");
+            let (_, cut) = writers(DISK, &format!("writers-{size}"), size);
+            assert_eq!(cut, 0);
         }
     }
 
@@ -669,6 +962,30 @@ mod real {
             for size in [2_000, LARGE] {
                 let name = format!("threads-{size}-{turn}");
                 assert_eq!(threads(Disk::Real, &name, size), 0);
+            }
+        }
+    }
+
+    /// What the policy is for, on the file system itself: `Strict` refuses
+    /// states that `CutUnsynced` opens with every acknowledged record.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_a_group_torn_by_another_writers_flush_is_cut() {
+        for size in SIZES {
+            let (strict, cut) = late(Disk::Real, &format!("late-{size}"), size);
+            assert!(strict > 0 && cut == 0, "{strict} and {cut}");
+        }
+    }
+
+    /// Without anything held back. How many `Strict` refuses is for reading.
+    #[test]
+    #[ignore = "needs root, dm-log-writes and a mount point"]
+    fn test_many_writers_tear_no_group_that_is_refused() {
+        for turn in 0..3 {
+            for size in SIZES {
+                let name = format!("writers-{size}-{turn}");
+                let (_, cut) = writers(Disk::Real, &name, size);
+                assert_eq!(cut, 0);
             }
         }
     }
