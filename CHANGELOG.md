@@ -34,7 +34,8 @@ changes.
   `Strict` refuses a log whose last group was torn with a later record whole;
   this policy opens it.
   - **What it costs:** one more small write and flush for each flush of the log,
-    so a commit takes about twice as long. `docs/BENCHMARKS.md` has the numbers.
+    so a commit took about 1.4 times as long on a Linux runner and twice as long
+    on a Windows one. `docs/BENCHMARKS.md` has the numbers.
   - **What it writes:** the `synced` file holds 24 bytes instead of 12, filled
     with zeros up to 4 KiB. The log's own bytes do not change.
   - **Going back** to 1.6, 1.7 or 1.8 works. The first open there writes the whole

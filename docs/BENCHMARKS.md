@@ -88,30 +88,49 @@ load from other work, so read the figures as approximate. Medians.
   at the low end. A smaller `max_record_size` shrinks the number of plausible
   offsets.
 
-## The mark at every sync — 1.9.0
+## The mark at every sync
 
 `cargo bench --bench commit_mark`: what a commit costs under
 `OpenPolicy::CutUnsynced`, which writes and flushes a small mark after each flush of
-the log. 256-byte records, 16 MiB segments, microseconds per commit.
+the log. Measured for 1.9.0 with 256-byte records and 16 MiB segments, in
+microseconds per commit. The logs take turns for 40 rounds, in an order that is
+reversed every other round.
 
-A GitHub Windows runner, 40 rounds:
+A GitHub Linux runner:
 
 | Commits | Log | Median | p90 | p99 |
 |---------|-----|-------:|----:|----:|
-| One thread, 1 record per sync | 1.8.2, `Strict` | 2,490 | 3,101 | 5,578 |
-| | `Strict` | 2,498 | 3,134 | 6,384 |
-| | `CutUnsynced` | 5,036 | 6,212 | 10,185 |
-| One thread, 16 records per sync | 1.8.2, `Strict` | 2,693 | 3,857 | 6,590 |
-| | `Strict` | 2,691 | 3,815 | 7,276 |
-| | `CutUnsynced` | 5,337 | 6,784 | 11,647 |
-| 8 threads, 1 record per sync | 1.8.2, `Strict` | 5,550 | 9,332 | 14,664 |
-| | `Strict` | 5,362 | 9,036 | 13,824 |
-| | `CutUnsynced` | 11,675 | 14,185 | 26,682 |
+| One thread, 1 record per sync | 1.8.2, `Strict` | 289 | 362 | 539 |
+| | `Strict` | 290 | 363 | 545 |
+| | `CutUnsynced` | 418 | 496 | 664 |
+| One thread, 16 records per sync | 1.8.2, `Strict` | 358 | 415 | 556 |
+| | `Strict` | 355 | 407 | 530 |
+| | `CutUnsynced` | 480 | 538 | 669 |
+| 8 threads, 1 record per sync | 1.8.2, `Strict` | 696 | 876 | 999 |
+| | `Strict` | 690 | 863 | 989 |
+| | `CutUnsynced` | 959 | 1,142 | 1,284 |
 
-- With the policy a commit takes about twice as long: two flushes instead of one.
-  More records per sync spread that cost.
-- Without it nothing changes. The `Strict` rows differ from 1.8.2 by less than 1.8.2
-  differs from itself when it takes both places in the bench.
+A GitHub Windows runner, with a disk that now and then stalls for tens of
+milliseconds:
+
+| Commits | Log | Median | p90 | p99 |
+|---------|-----|-------:|----:|----:|
+| One thread, 1 record per sync | 1.8.2, `Strict` | 2,824 | 4,205 | 31,592 |
+| | `Strict` | 2,836 | 4,181 | 27,884 |
+| | `CutUnsynced` | 5,729 | 8,104 | 47,273 |
+| One thread, 16 records per sync | 1.8.2, `Strict` | 2,913 | 4,731 | 73,008 |
+| | `Strict` | 2,913 | 4,455 | 16,960 |
+| | `CutUnsynced` | 5,859 | 8,644 | 63,176 |
+| 8 threads, 1 record per sync | 1.8.2, `Strict` | 5,537 | 10,125 | 82,392 |
+| | `Strict` | 5,300 | 9,922 | 102,544 |
+| | `CutUnsynced` | 12,290 | 25,601 | 170,318 |
+
+- With the policy the median commit took 1.3 to 1.5 times as long on Linux and 2.0
+  to 2.2 times as long on Windows: two flushes instead of one. More records per
+  sync spread that cost.
+- Without it the medians stay within 1% of 1.8.2, apart from 8 threads on Windows,
+  which came out 4% faster. That is noise: on another machine 1.8.2 differed from
+  itself by up to 6%.
 
 ## Head-to-head — `cargo bench --bench compare`
 
