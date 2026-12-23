@@ -28,11 +28,21 @@ jobs:
           WAL_MEASURE_DIR: ${{ runner.temp }}
         run: |
           set -u
-          for round in 1 2 3; do
-            if [ $((round % 2)) = 1 ]; then order="plain wt"; else order="wt plain"; fi
-            for mode in $order; do
-              echo "== round $round mode $mode"
-              if [ "$mode" = wt ]; then export WAL_MEASURE_WRITE_THROUGH=1; else unset WAL_MEASURE_WRITE_THROUGH; fi
-              cargo test --release --test measure_throttle -- --nocapture --test-threads 1 2>&1 | grep -E "^MEASURE|panicked|test result"
+          run() {
+            echo "== $*"
+            env "$@" cargo test --release --test measure_throttle -- --nocapture --test-threads 1 2>&1 \
+              | grep -E "^MEASURE|panicked|test result"
+          }
+          for rate in 128 0; do
+            for round in 1 2; do
+              if [ $round = 1 ]; then order="a b c d"; else order="d c b a"; fi
+              for m in $order; do
+                case $m in
+                  a) run WAL_MEASURE_RATE_MIB=$rate WAL_MEASURE_LOG=wal ;;
+                  b) run WAL_MEASURE_RATE_MIB=$rate WAL_MEASURE_LOG=wal WAL_MEASURE_WRITE_THROUGH=1 ;;
+                  c) run WAL_MEASURE_RATE_MIB=$rate WAL_MEASURE_LOG=raw_buffered ;;
+                  d) run WAL_MEASURE_RATE_MIB=$rate WAL_MEASURE_LOG=raw_unbuffered ;;
+                esac
+              done
             done
           done
