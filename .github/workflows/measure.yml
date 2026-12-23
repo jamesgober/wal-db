@@ -1,0 +1,38 @@
+name: Measure
+
+on:
+  push:
+    branches: [measure/windows-log-throttle]
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "--cfg wal_measure"
+
+jobs:
+  throttle:
+    name: Log under cached writes (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build
+        run: cargo test --release --test measure_throttle --no-run
+      - name: Measure, alternating modes
+        shell: bash
+        env:
+          WAL_MEASURE_DIR: ${{ runner.temp }}
+        run: |
+          set -u
+          for round in 1 2 3; do
+            if [ $((round % 2)) = 1 ]; then order="plain wt"; else order="wt plain"; fi
+            for mode in $order; do
+              echo "== round $round mode $mode"
+              if [ "$mode" = wt ]; then export WAL_MEASURE_WRITE_THROUGH=1; else unset WAL_MEASURE_WRITE_THROUGH; fi
+              cargo test --release --test measure_throttle -- --nocapture --test-threads 1 2>&1 | grep -E "^MEASURE|panicked|test result"
+            done
+          done

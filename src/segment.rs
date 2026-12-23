@@ -281,7 +281,7 @@ impl SegmentedStore {
         // Flush every segment before recovery reads it, and keep the handles.
         let mut segments = HashMap::with_capacity(found.len());
         for &(index, _) in &found {
-            let file = OpenOptions::new()
+            let file = measure_flags(&mut OpenOptions::new())
                 .read(true)
                 .write(true)
                 .open(dir.join(segment_name(index)))
@@ -429,7 +429,7 @@ impl SegmentedStore {
             return Ok(Arc::clone(segment));
         }
         let path = self.dir.join(segment_name(index));
-        let file = OpenOptions::new()
+        let file = measure_flags(&mut OpenOptions::new())
             .read(true)
             .write(true)
             .create(true)
@@ -452,7 +452,7 @@ impl SegmentedStore {
             return Ok(Some(Arc::clone(segment)));
         }
         let path = self.dir.join(segment_name(index));
-        match OpenOptions::new().read(true).write(true).open(&path) {
+        match measure_flags(&mut OpenOptions::new()).read(true).write(true).open(&path) {
             Ok(file) => {
                 let mut map = self.write_map();
                 if let Some(existing) = map.get(&index) {
@@ -573,6 +573,23 @@ impl SegmentedStore {
             .truncate(false)
             .open(&path)
     }
+}
+
+/// Measurement only (`--cfg wal_measure`, Windows): open segments with
+/// `FILE_FLAG_WRITE_THROUGH` when `WAL_MEASURE_WRITE_THROUGH` is set.
+#[cfg(all(windows, wal_measure, not(outage)))]
+fn measure_flags(options: &mut OpenOptions) -> &mut OpenOptions {
+    use std::os::windows::fs::OpenOptionsExt;
+    if std::env::var_os("WAL_MEASURE_WRITE_THROUGH").is_some() {
+        let _ = options.custom_flags(0x8000_0000);
+    }
+    options
+}
+
+/// Segments open with the default flags.
+#[cfg(not(all(windows, wal_measure, not(outage))))]
+fn measure_flags(options: &mut OpenOptions) -> &mut OpenOptions {
+    options
 }
 
 /// Make the log directory `dir` and any directory missing above it.
