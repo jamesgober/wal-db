@@ -653,10 +653,14 @@ fn marker(offset: u64) -> [u8; HEAD_FILE_LEN] {
 /// between them, the next open finds the new file under `next` and puts it
 /// in place ([`put_next_in_place`]). Before 1.10 the file was renamed from
 /// `tmp` straight over `name`: such a crash left no `name`, and an open that
-/// needed it refused. A `next` found here is from a write cut between its
-/// two renames with `name` still in place (an open puts a lone one in
-/// place), so it is older than `bytes` and is removed first, which keeps the
-/// rename to `next` a rename to a free name.
+/// needed it refused.
+///
+/// A lone `next` (no `name`) is put in place first, as an open does: a
+/// failed rename of an earlier write in this process can leave one, and it
+/// is then the only copy, which must not be removed. A `next` beside `name`
+/// is from a write that stopped between its two renames, so it is older than
+/// `bytes`; it is removed, which keeps the rename to `next` a rename to a
+/// free name.
 ///
 /// Cost: one more rename per file written, and one failed removal; both are
 /// on this path only (a head move, and once when a log is made).
@@ -666,6 +670,7 @@ fn write_small_file(
     bytes: &[u8],
     what: &'static str,
 ) -> Result<()> {
+    put_next_in_place(dir, next, name, what)?;
     let tmp = dir.join(tmp);
     let file = OpenOptions::new()
         .write(true)
@@ -1910,6 +1915,33 @@ mod tests {
             WalError::RecordTooLarge { len: 9, max: 8 }.corrupt_reason(),
             None
         );
+    }
+
+    /// A head move whose second rename failed in a running store, leaving
+    /// `head.next` and no `head`: the next move puts the leftover in place
+    /// before it writes, so the marker is never left with no copy, and ends
+    /// with only `head`.
+    #[test]
+    fn test_a_lone_head_next_in_a_running_store_is_put_in_place_before_the_next_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        steps::stop_the_next_small_file_write();
+        assert!(store.truncate_before(48).is_err());
+        fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+
+        steps::fail_the_next_small_file_flush();
+        assert!(store.truncate_before(56).is_err());
+        // The failed write stopped before its renames; the leftover is now
+        // the marker, under its own name.
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(48));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+
+        assert_eq!(store.truncate_before(56).unwrap(), 56);
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(56));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
     }
 
     /// The meta file of a new log stopped between its renames, with no
