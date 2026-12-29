@@ -148,7 +148,7 @@ mod sync;
 mod wal;
 
 pub use crate::config::{OpenPolicy, RecoveryPolicy, WalConfig};
-pub use crate::error::{Result, WalError};
+pub use crate::error::{CorruptReason, Result, WalError};
 pub use crate::lsn::Lsn;
 pub use crate::segment::SegmentedStore;
 pub use crate::store::{FileStore, MemStore, SyncedMark, WalStore};

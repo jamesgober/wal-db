@@ -93,7 +93,94 @@ pub enum WalError {
     },
 }
 
+/// The reason text of the open's refusal when a segmented log's first
+/// segments were removed and its head marker is missing or damaged. Part of
+/// the 1.x behaviour: unchanged since the refusal was added.
+pub(crate) const HEAD_MARKER_DROPPED: &str =
+    "the log's first segments were dropped and its head marker is missing or damaged";
+
+/// As [`HEAD_MARKER_DROPPED`], when the start of segment 0 was wiped by
+/// secure delete instead.
+pub(crate) const HEAD_MARKER_WIPED: &str =
+    "the log's start was wiped and its head marker is missing or damaged";
+
+/// A named reason for a [`WalError::Corruption`], from
+/// [`WalError::corrupt_reason`].
+///
+/// Only some refusals have a name; more may get one in later versions, so a
+/// `match` over this type must include a wildcard arm.
+///
+/// Since 1.10.0.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CorruptReason {
+    /// A segmented log's open found its first records dropped (their
+    /// segments removed, or the start of segment 0 wiped by secure delete)
+    /// and the head marker that says where the log now starts missing or
+    /// failing its checksum. The open changed and deleted nothing.
+    ///
+    /// **What it proves:** the directory holds a segmented log whose first
+    /// segments are gone (or whose start was wiped), and where its first
+    /// surviving record starts cannot be read from the marker. Removing
+    /// segment files by hand gives the same refusal, so it does not prove
+    /// that every record past the old head is still there; wal-db itself
+    /// removes only segments below the head, so what is left normally holds
+    /// every record past it, acknowledged ones included.
+    ///
+    /// **What it does not prove:** that the log is empty, lost, or safe to
+    /// replace. A caller must not take this as permission to recreate or
+    /// clear the log: that discards every record in the segments that are
+    /// left. Nor does it say the remaining records are intact; the open
+    /// stopped before reading them.
+    ///
+    /// **What to do:** put the marker back. A log written by 1.9 or older
+    /// that lost the marker to a crash during a head move on a file system
+    /// where a rename over a file is two steps (NTFS, FAT) has the new marker
+    /// whole as `head.tmp`; renaming it to `head` opens the log at that
+    /// head. From 1.10 that crash leaves `head.next`, which the open puts in
+    /// place itself. Otherwise restore the directory from a copy.
+    HeadMarkerMissing,
+}
+
 impl WalError {
+    /// The named reason of a [`WalError::Corruption`], if it has one.
+    ///
+    /// `None` means "no named reason": the error is another variant, or a
+    /// corruption this version gives no name to. It does not mean there is
+    /// no corruption. The reason is found from the error's reason text, so
+    /// the variant and the text stay what they were before 1.10, and callers
+    /// that match on them see no change.
+    ///
+    /// Since 1.10.0.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use wal_db::{CorruptReason, SegmentedStore, WalError};
+    ///
+    /// # let dir = tempfile::tempdir().map_err(WalError::from)?;
+    /// match SegmentedStore::open(dir.path(), 1024 * 1024) {
+    ///     Ok(_store) => {}
+    ///     Err(error) if error.corrupt_reason() == Some(CorruptReason::HeadMarkerMissing) => {
+    ///         // Keep the directory as it is, and put the head marker back.
+    ///         return Err(error);
+    ///     }
+    ///     Err(error) => return Err(error),
+    /// }
+    /// # Ok::<(), WalError>(())
+    /// ```
+    #[must_use]
+    pub fn corrupt_reason(&self) -> Option<CorruptReason> {
+        match self {
+            WalError::Corruption { reason, .. }
+                if *reason == HEAD_MARKER_DROPPED || *reason == HEAD_MARKER_WIPED =>
+            {
+                Some(CorruptReason::HeadMarkerMissing)
+            }
+            _ => None,
+        }
+    }
+
     /// Wrap an [`io::Error`] with the static context describing the operation.
     pub(crate) fn io(context: &'static str, source: io::Error) -> Self {
         WalError::Io { context, source }

@@ -83,7 +83,7 @@ When `sync` returns an error the records are not durable, and the handle stops a
 
 ```toml
 [dependencies]
-wal-db = "1.9"
+wal-db = "1.10"
 ```
 
 <br>
@@ -283,7 +283,7 @@ By default a record is bytes. With the `pack-io-2` feature, a record can be any 
 
 ```toml
 [dependencies]
-wal-db = { version = "1.9", features = ["pack-io-2"] }
+wal-db = { version = "1.10", features = ["pack-io-2"] }
 ```
 
 ```rust

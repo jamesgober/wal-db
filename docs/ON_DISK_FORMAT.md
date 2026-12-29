@@ -188,8 +188,8 @@ log is never read with the wrong size (every offset would be wrong):
 written before 1.4 has no `meta` file: on its first open the size is checked
 against the segment files (every segment but the last is full, so one longer
 than `S`, or none of them exactly `S` long, means another size) and then
-recorded. Readers before 1.4 ignore the file. It is written atomically through
-`meta.tmp`, like the `head` marker below.
+recorded. Readers before 1.4 ignore the file. It is replaced through
+`meta.tmp` and `meta.next`, like the `head` marker below.
 
 ### Mapping and spanning
 
@@ -245,10 +245,27 @@ written and flushed *before* any segment is deleted, so a crash mid-truncation
 still recovers from the correct boundary. It is absent until the first prefix
 truncation; when absent, the head is 0.
 
-A writer replaces the marker atomically: it writes `head.tmp`, flushes it, renames
-it over `head`, and flushes the directory where the platform allows. A crash
-leaves the old marker or the new one, and possibly a stale `head.tmp`, which
-readers ignore.
+A writer replaces the marker atomically: it writes `head.tmp`, flushes it,
+renames it to `head.next` (removing a `head.next` left by an earlier write
+first, so the name is free), renames that over `head`, and flushes the
+directory where the platform allows, or else the marker under its new name. A
+crash leaves the old marker or the new one, and possibly a stale `head.tmp` or
+`head.next`.
+
+Where a rename over a file is two steps (NTFS and FAT remove the old file
+first), a crash between them leaves no `head` and the new marker whole as
+`head.next`. An open that finds `head.next`, no `head` and no `head.tmp` renames
+it to `head` first; with `head` present it leaves `head.next` alone, since the
+write that made it did not return. A writer does the same before it creates
+`head.tmp`, so it never leaves `head.tmp`, `head.next` and no `head` together.
+That state comes from an older version run on the log after such a crash: it
+ignores `head.next`, writes a newer marker through `head.tmp` straight over
+`head`, and a crash there leaves the newer marker in `head.tmp`. `head.next` is
+then stale and is not taken: the open goes on as below, as the older version
+would. The same holds for `meta`, `meta.tmp` and `meta.next`. (Since
+1.10. Before, the marker was renamed from `head.tmp` straight over `head`, and
+that crash left `head.tmp` whole and no `head`; the open below then refused a
+log that had had a prefix dropped. Renaming `head.tmp` to `head` opens it.)
 
 The marker is the head even when the segment files end before it. Dropping a
 prefix flushes the marker, not the records at and after the new head, so a
@@ -264,7 +281,8 @@ treated as absent. While segment 0 still exists the head falls back to 0 and
 recovery reads the whole log, which never skips a live record. Once a prefix has
 been dropped (the lowest segment is above 0), an unreadable marker leaves no
 safe place to start, so since 1.4 the open is refused with `Corruption` and
-nothing is deleted. (Before 1.4 the default open read from 0, found nothing,
+nothing is deleted. Since 1.10 that error's `corrupt_reason()` is
+`HeadMarkerMissing`. (Before 1.4 the default open read from 0, found nothing,
 and cut the whole log.) A reader that does not understand the `head` file
 ignores it entirely (it is not a `.wal` segment), which is correct only for logs
 that never had a prefix dropped.

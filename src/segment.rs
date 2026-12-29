@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     disk::{self as fs, File, OpenOptions},
-    error::{Result, WalError},
+    error::{HEAD_MARKER_DROPPED, HEAD_MARKER_WIPED, Result, WalError},
     store::{
         SyncedMark, WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
         pwrite_zeros, sync_dir,
@@ -42,9 +42,15 @@ const NAME_EXT: &str = "wal";
 /// Name of the file that records the log's head (its lowest surviving offset)
 /// after a prefix has been dropped. Absent until the first `truncate_before`.
 const HEAD_FILE: &str = "head";
-/// The marker is written here, flushed, and renamed over [`HEAD_FILE`], so a
-/// crash leaves the old marker or the new one and never a torn one.
+/// The marker is written here and flushed, so a crash leaves the old marker
+/// or the new one and never a torn one.
 const HEAD_TMP_FILE: &str = "head.tmp";
+/// The flushed marker is renamed here, a name that is free, and then over
+/// [`HEAD_FILE`] (since 1.10). Where a rename over a file is two steps (NTFS
+/// and FAT remove the old file first), a crash between them leaves the new
+/// marker whole under this name and no [`HEAD_FILE`]; the next open puts it
+/// in place.
+const HEAD_NEXT_FILE: &str = "head.next";
 /// Size of the head marker: an 8-byte offset plus a 4-byte CRC32C of it.
 const HEAD_FILE_LEN: usize = 12;
 /// Name of the file that records how far the log is known to be on stable
@@ -67,8 +73,11 @@ const SYNCED_FILE_LEN: usize = 4096;
 /// Name of the file that records the segment size the log was written with
 /// (since 1.4). Readers before 1.4 ignore it.
 const META_FILE: &str = "meta";
-/// Written here, flushed, and renamed over [`META_FILE`].
+/// Written here, flushed, renamed to [`META_NEXT_FILE`], and then over
+/// [`META_FILE`].
 const META_TMP_FILE: &str = "meta.tmp";
+/// As [`HEAD_NEXT_FILE`], for the meta file (since 1.10).
+const META_NEXT_FILE: &str = "meta.next";
 /// The meta file's magic.
 const META_MAGIC: &[u8; 8] = b"WALSEGSZ";
 /// Size of the meta file: magic, the segment size as a u64, and a CRC32C of
@@ -199,6 +208,15 @@ impl SegmentedStore {
     /// - [`WalError::Corruption`] if the log was written with another segment
     ///   size, or if its first segments were dropped and the head marker that
     ///   says where it now starts is missing or damaged. Nothing is deleted.
+    ///   The second has the named reason
+    ///   [`CorruptReason::HeadMarkerMissing`](crate::CorruptReason::HeadMarkerMissing)
+    ///   ([`WalError::corrupt_reason`]).
+    ///
+    /// A crash between the two renames of a head move, where a rename over a
+    /// file is two steps, leaves the new marker as `head.next` and no `head`;
+    /// the open puts it in place (since 1.10), unless a `head.tmp` is beside
+    /// it, which only an older version leaves there. The same goes for
+    /// `meta`.
     pub fn open(dir: impl AsRef<Path>, segment_size: u64) -> Result<Self> {
         if segment_size == 0 {
             return Err(WalError::io(
@@ -208,6 +226,19 @@ impl SegmentedStore {
         }
         let dir = dir.as_ref().to_path_buf();
         make_log_dir(&dir)?;
+        // A crash between the two renames of a head or meta write, where a
+        // rename over a file is two steps, left the new file under its
+        // `.next` name only.
+        put_next_in_place(
+            &dir,
+            [META_TMP_FILE, META_NEXT_FILE, META_FILE],
+            "putting the meta file in place",
+        )?;
+        put_next_in_place(
+            &dir,
+            [HEAD_TMP_FILE, HEAD_NEXT_FILE, HEAD_FILE],
+            "putting the head marker in place",
+        )?;
 
         // Every segment, by index, with its file length.
         let mut found: Vec<(u64, u64)> = Vec::new();
@@ -246,10 +277,7 @@ impl SegmentedStore {
             // No marker (or a damaged one) and segment 0 wiped at its start:
             // records were dropped, and where the log now starts is lost.
             None if lowest == 0 && !found.is_empty() && starts_wiped(&dir)? => {
-                return Err(WalError::corruption(
-                    0,
-                    "the log's start was wiped and its head marker is missing or damaged",
-                ));
+                return Err(WalError::corruption(0, HEAD_MARKER_WIPED));
             }
             // No marker (or a damaged one) and segment 0 still here: the whole
             // log is present and recovery reads it from the start.
@@ -257,7 +285,7 @@ impl SegmentedStore {
             None => {
                 return Err(WalError::corruption(
                     lowest.saturating_mul(segment_size),
-                    "the log's first segments were dropped and its head marker is missing or damaged",
+                    HEAD_MARKER_DROPPED,
                 ));
             }
         };
@@ -487,8 +515,7 @@ impl SegmentedStore {
     fn write_head_file(&self, head: u64) -> Result<()> {
         write_small_file(
             &self.dir,
-            HEAD_TMP_FILE,
-            HEAD_FILE,
+            [HEAD_TMP_FILE, HEAD_NEXT_FILE, HEAD_FILE],
             &marker(head),
             "the head marker",
         )
@@ -619,14 +646,36 @@ fn marker(offset: u64) -> [u8; HEAD_FILE_LEN] {
 }
 
 /// Write `bytes` to `dir/name` atomically and durably: through `tmp`,
-/// flushed, renamed over `name`, and the directory flushed.
+/// flushed, renamed to `next`, then over `name`, and the directory flushed.
+///
+/// The file under `next` is always whole, so where the rename over `name` is
+/// two steps (NTFS and FAT remove the old file first) and a crash comes
+/// between them, the next open finds the new file under `next` and puts it
+/// in place ([`put_next_in_place`]). Before 1.10 the file was renamed from
+/// `tmp` straight over `name`: such a crash left no `name`, and an open that
+/// needed it refused.
+///
+/// A lone `next` (no `name`) is put in place first, as an open does: a
+/// failed rename of an earlier write in this process can leave one, and it
+/// is then the only copy, which must not be removed. That step runs before
+/// `tmp` is created, and an error there returns before anything is written,
+/// so this function never leaves `tmp`, `next` and no `name` together; keep
+/// that order. A `next` beside `name`, or beside a `tmp` with no `name` (left
+/// by a version before 1.10, see [`put_next_in_place`]), is older than
+/// `bytes`; it is removed, which keeps the rename to `next` a rename to a
+/// free name.
+///
+/// Cost: one more rename per file written, and one failed removal; both are
+/// on this path only (a head move, and once when a log is made).
 fn write_small_file(
     dir: &Path,
-    tmp: &str,
-    name: &str,
+    [tmp, next, name]: [&str; 3],
     bytes: &[u8],
     what: &'static str,
 ) -> Result<()> {
+    // Must stay before `tmp` is created: that order is what lets
+    // `put_next_in_place` take `next` only when no `tmp` is beside it.
+    put_next_in_place(dir, [tmp, next, name], what)?;
     let tmp = dir.join(tmp);
     let file = OpenOptions::new()
         .write(true)
@@ -640,10 +689,77 @@ fn write_small_file(
     durable_sync(&file).map_err(|e| WalError::io(what, e))?;
     // Windows refuses to rename a file that still has an open handle.
     drop(file);
+    let next = dir.join(next);
+    match fs::remove_file(&next) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(WalError::io(what, error)),
+    }
+    #[cfg(test)]
+    if steps::stop_after_removing_next_if_asked() {
+        return Err(WalError::io(
+            what,
+            io::Error::other("stopped before the first rename"),
+        ));
+    }
+    fs::rename(&tmp, &next).map_err(|e| WalError::io(what, e))?;
+    #[cfg(test)]
+    if steps::stop_if_asked() {
+        return Err(WalError::io(
+            what,
+            io::Error::other("stopped between the renames"),
+        ));
+    }
     let path = dir.join(name);
-    fs::rename(&tmp, &path).map_err(|e| WalError::io(what, e))?;
+    fs::rename(&next, &path).map_err(|e| WalError::io(what, e))?;
     sync_dir(dir).map_err(|e| WalError::io("flushing the log directory", e))?;
     flush_renamed(&path).map_err(|e| WalError::io(what, e))
+}
+
+/// Put `dir/next` in place as `dir/name` when `name` is missing: what a
+/// crash between the two renames of [`write_small_file`] leaves where a
+/// rename over a file is two steps. The file under `next` was flushed whole
+/// before it got that name; its contents are checked by whoever reads
+/// `name`, as for any other. Nothing is deleted.
+///
+/// Nothing is done when `name` is there (a `next` beside it is from a write
+/// that did not finish, and the next write removes it), when there is no
+/// `next`, or when a `tmp` is there too. 1.10 never leaves `tmp`, `next` and
+/// no `name` together: it renames `tmp` to `next` before `name` can go, and
+/// runs this before it creates `tmp`. That state comes from a version before
+/// 1.10 run on the log after a 1.10 write stopped between its renames: the
+/// older version ignores `next`, writes a newer file through `tmp` straight
+/// over `name`, and a crash in that rename leaves the newer file in `tmp`
+/// and the stale one in `next`. Taking `next` there would put an old head in
+/// place: records dropped since would come back, and after secure delete the
+/// old head points into zeros, where recovery would find the end of the log
+/// and cut the records after it. The open then goes on as the older version
+/// did, refusing a log that had a prefix dropped and reading one whose
+/// segment 0 is there from its start.
+fn put_next_in_place(dir: &Path, [tmp, next, name]: [&str; 3], what: &'static str) -> Result<()> {
+    let path = dir.join(name);
+    if present(&path).map_err(|e| WalError::io(what, e))? {
+        return Ok(());
+    }
+    let next = dir.join(next);
+    if !present(&next).map_err(|e| WalError::io(what, e))?
+        || present(&dir.join(tmp)).map_err(|e| WalError::io(what, e))?
+    {
+        return Ok(());
+    }
+    fs::rename(&next, &path).map_err(|e| WalError::io(what, e))?;
+    sync_dir(dir).map_err(|e| WalError::io("flushing the log directory", e))?;
+    flush_renamed(&path).map_err(|e| WalError::io(what, e))
+}
+
+/// Whether `path` names anything. Any error but "not found" is returned, so
+/// an unreadable directory is never taken for a missing file.
+fn present(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Make a rename durable where no directory can be flushed: flush the file
@@ -702,7 +818,12 @@ fn check_segment_size(dir: &Path, segment_size: u64, found: &[(u64, u64)]) -> Re
     buf[8..16].copy_from_slice(&segment_size.to_le_bytes());
     let crc = crate::crc::crc32c(&buf[..16]);
     buf[16..].copy_from_slice(&crc.to_le_bytes());
-    write_small_file(dir, META_TMP_FILE, META_FILE, &buf, "the log's meta file")
+    write_small_file(
+        dir,
+        [META_TMP_FILE, META_NEXT_FILE, META_FILE],
+        &buf,
+        "the log's meta file",
+    )
 }
 
 /// The segment size recorded in the meta file, or `None` when there is none.
@@ -1108,6 +1229,36 @@ mod steps {
         }
         Ok(())
     }
+
+    thread_local! {
+        static STOP_NEXT_WRITE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make the next small file write (`meta`, `head`) on this thread stop
+    /// between its two renames, once: the new file is left under its
+    /// `.next` name, as a crash there leaves it.
+    pub(super) fn stop_the_next_small_file_write() {
+        STOP_NEXT_WRITE.with(|stop| stop.set(true));
+    }
+
+    pub(super) fn stop_if_asked() -> bool {
+        STOP_NEXT_WRITE.with(|stop| stop.replace(false))
+    }
+
+    thread_local! {
+        static STOP_AFTER_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Make the next small file write on this thread stop after it removed
+    /// a leftover `.next` and before its first rename, once: the new file is
+    /// left under its `.tmp` name.
+    pub(super) fn stop_the_next_small_file_write_before_its_renames() {
+        STOP_AFTER_REMOVE.with(|stop| stop.set(true));
+    }
+
+    pub(super) fn stop_after_removing_next_if_asked() -> bool {
+        STOP_AFTER_REMOVE.with(|stop| stop.replace(false))
+    }
 }
 
 #[cfg(test)]
@@ -1275,9 +1426,18 @@ mod tests {
         );
 
         fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+        // The variant, offset and text are those of 1.9; the reason is named.
+        let error = SegmentedStore::open(dir.path(), 64).err().unwrap();
+        assert_eq!(
+            error.corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
         assert!(matches!(
-            SegmentedStore::open(dir.path(), 64),
-            Err(WalError::Corruption { .. })
+            error,
+            WalError::Corruption {
+                offset: 0,
+                reason: "the log's start was wiped and its head marker is missing or damaged",
+            }
         ));
     }
 
@@ -1582,6 +1742,7 @@ mod tests {
         store.write_head_file(2).unwrap();
         assert_eq!(read_head_file(dir.path()).unwrap(), Some(2));
         assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
     }
 
     #[test]
@@ -1596,6 +1757,399 @@ mod tests {
         // The next replacement overwrites the leftover.
         store.write_head_file(9).unwrap();
         assert_eq!(read_head_file(dir.path()).unwrap(), Some(9));
+    }
+
+    /// A store over 16-byte segments with 64 bytes written and the first
+    /// two segments dropped (head 40), then a head move to `to` stopped
+    /// between its two renames, and `head` removed: what a crash in the
+    /// rename over `head` leaves where that rename is two steps.
+    fn head_name_lost(dir: &Path, to: u64) {
+        let store = SegmentedStore::open(dir, 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        steps::stop_the_next_small_file_write();
+        assert!(store.truncate_before(to).is_err());
+        drop(store);
+        assert!(dir.join(segment_name(2)).exists());
+        fs::remove_file(dir.join(HEAD_FILE)).unwrap();
+        assert!(dir.join(HEAD_NEXT_FILE).exists());
+    }
+
+    #[test]
+    fn test_a_lost_head_name_is_taken_from_head_next() {
+        let dir = tempfile::tempdir().unwrap();
+        head_name_lost(dir.path(), 56);
+
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.head().unwrap(), 56);
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(56));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+        assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+    }
+
+    /// Before 1.10 the marker was renamed from `head.tmp` straight over
+    /// `head`, so a crash there left `head.tmp` alone. It is not taken: the
+    /// open refuses as before, and nothing is deleted.
+    #[test]
+    fn test_a_lost_head_name_beside_head_tmp_alone_is_refused_and_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        head_name_lost(dir.path(), 56);
+        fs::rename(
+            dir.path().join(HEAD_NEXT_FILE),
+            dir.path().join(HEAD_TMP_FILE),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            SegmentedStore::open(dir.path(), 16),
+            Err(WalError::Corruption { offset: 32, .. })
+        ));
+        assert_eq!(
+            fs::read(dir.path().join(HEAD_TMP_FILE)).unwrap(),
+            marker(56)
+        );
+        assert!(!dir.path().join(HEAD_FILE).exists());
+    }
+
+    /// Stopped between the renames with `head` still there: the old marker
+    /// is the head (the move never returned, and nothing below the new head
+    /// was removed), and the next move replaces the leftover.
+    #[test]
+    fn test_a_head_next_beside_head_is_from_an_unfinished_move() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(dir.path(), 16).unwrap();
+            store.write_at(0, &[0xAB; 64]).unwrap();
+            store.sync().unwrap();
+            assert_eq!(store.truncate_before(40).unwrap(), 40);
+            steps::stop_the_next_small_file_write();
+            assert!(store.truncate_before(56).is_err());
+        }
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        assert_eq!(store.head().unwrap(), 40);
+        assert!(dir.path().join(segment_name(2)).exists());
+        assert!(dir.path().join(HEAD_NEXT_FILE).exists());
+
+        assert_eq!(store.truncate_before(48).unwrap(), 48);
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(48));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+        assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+    }
+
+    /// A store over 16-byte segments with 64 bytes written and the first
+    /// two segments dropped (head 40).
+    fn prefix_dropped(dir: &Path) {
+        let store = SegmentedStore::open(dir, 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        assert!(!dir.join(segment_name(1)).exists());
+    }
+
+    /// The refusal for a lost head marker keeps the variant, offset and text
+    /// it had in 1.9, and has the named reason.
+    #[test]
+    fn test_a_lost_head_marker_is_refused_as_in_1_9_with_a_named_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+
+        let error = SegmentedStore::open(dir.path(), 16).err().unwrap();
+        assert_eq!(
+            error.corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
+        assert!(matches!(
+            error,
+            WalError::Corruption {
+                offset: 32,
+                reason: "the log's first segments were dropped and its head marker is missing or damaged",
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "log corruption at byte offset 32: the log's first segments were dropped and its head marker is missing or damaged"
+        );
+        assert!(dir.path().join(segment_name(2)).exists());
+    }
+
+    /// A damaged marker is the same case once a prefix was dropped (the open
+    /// cannot tell where the log starts), and no case at all while segment 0
+    /// is there: the log is read from its start.
+    #[test]
+    fn test_a_damaged_head_marker_has_the_reason_only_once_a_prefix_was_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        fs::write(dir.path().join(HEAD_FILE), [0xAB; HEAD_FILE_LEN]).unwrap();
+        assert_eq!(
+            SegmentedStore::open(dir.path(), 16)
+                .err()
+                .unwrap()
+                .corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
+
+        let whole = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(whole.path(), 16).unwrap();
+            store.write_at(0, &[0xAB; 64]).unwrap();
+            store.sync().unwrap();
+        }
+        fs::write(whole.path().join(HEAD_FILE), [0xAB; HEAD_FILE_LEN]).unwrap();
+        assert_eq!(
+            SegmentedStore::open(whole.path(), 16)
+                .unwrap()
+                .head()
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A directory that does not exist, an empty one, and one whose head
+    /// marker was never written open as new or whole logs, with no error.
+    #[test]
+    fn test_a_missing_or_empty_log_is_no_lost_head_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not-there");
+        assert_eq!(
+            SegmentedStore::open(&missing, 16).unwrap().head().unwrap(),
+            0
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            SegmentedStore::open(empty.path(), 16)
+                .unwrap()
+                .head()
+                .unwrap(),
+            0
+        );
+        assert!(!empty.path().join(HEAD_FILE).exists());
+    }
+
+    /// Other refusals have no named reason, and no other variant has one.
+    #[test]
+    fn test_other_errors_have_no_named_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        let size = SegmentedStore::open(dir.path(), 32).err().unwrap();
+        assert!(matches!(size, WalError::Corruption { .. }));
+        assert_eq!(size.corrupt_reason(), None);
+
+        let gone = tempfile::tempdir().unwrap();
+        prefix_dropped(gone.path());
+        fs::remove_file(gone.path().join(segment_name(2))).unwrap();
+        let head = SegmentedStore::open(gone.path(), 16).err().unwrap();
+        assert!(matches!(head, WalError::Corruption { offset: 40, .. }));
+        assert_eq!(head.corrupt_reason(), None);
+
+        let other = WalError::Corruption {
+            offset: 0,
+            reason: "head marker",
+        };
+        assert_eq!(other.corrupt_reason(), None);
+        assert_eq!(
+            WalError::io("x", io::Error::other("y")).corrupt_reason(),
+            None
+        );
+        assert_eq!(
+            WalError::RecordTooLarge { len: 9, max: 8 }.corrupt_reason(),
+            None
+        );
+    }
+
+    /// A head move whose second rename failed in a running store, leaving
+    /// `head.next` and no `head`: the next move puts the leftover in place
+    /// before it writes, so the marker is never left with no copy, and ends
+    /// with only `head`.
+    #[test]
+    fn test_a_lone_head_next_in_a_running_store_is_put_in_place_before_the_next_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SegmentedStore::open(dir.path(), 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        steps::stop_the_next_small_file_write();
+        assert!(store.truncate_before(48).is_err());
+        // Stopped between the renames: `.next`, and no `.tmp` beside it.
+        assert!(dir.path().join(HEAD_NEXT_FILE).exists());
+        assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+        fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+
+        steps::fail_the_next_small_file_flush();
+        assert!(store.truncate_before(56).is_err());
+        // The failed write stopped before its renames; the leftover is now
+        // the marker, under its own name.
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(48));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+
+        assert_eq!(store.truncate_before(56).unwrap(), 56);
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(56));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+    }
+
+    /// A 1.10 head move stopped between its renames (`head` and a
+    /// `head.next` of 80), then a version before 1.10, which ignores
+    /// `head.next`, moved the head to 112 and was cut inside its rename over
+    /// `head`, leaving a newer marker (128) in `head.tmp` and no `head`.
+    /// Segments of 64 bytes, twelve 16-byte records; `head_at` is where the
+    /// log really starts.
+    fn stale_head_next(dir: &Path, secure: bool, head_at: u64) -> crate::WalConfig {
+        let config = crate::WalConfig::new().with_secure_delete(secure);
+        let wal = crate::Wal::open_segmented_with(dir, 64, config).unwrap();
+        for i in 0..12u64 {
+            let _ = wal.append(&i.to_le_bytes()).unwrap();
+        }
+        wal.sync().unwrap();
+        if head_at > 0 {
+            let _ = wal.truncate_before(crate::Lsn::new(head_at)).unwrap();
+        }
+        drop(wal);
+        fs::write(dir.join(HEAD_NEXT_FILE), marker(head_at.saturating_sub(32))).unwrap();
+        let _ = fs::remove_file(dir.join(HEAD_FILE));
+        fs::write(dir.join(HEAD_TMP_FILE), marker(head_at + 16)).unwrap();
+        config
+    }
+
+    fn all_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// With the first segments dropped the stale `head.next` is not taken:
+    /// the open refuses as the older version did, and every file is kept.
+    /// Before the rule it was taken, and with secure delete the open cut
+    /// every acknowledged record past the head it pointed below.
+    #[test]
+    fn test_a_stale_head_next_beside_head_tmp_is_not_taken_once_a_prefix_was_dropped() {
+        for secure in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = stale_head_next(dir.path(), secure, 112);
+            let before = all_names(dir.path());
+            let error = crate::Wal::open_segmented_with(dir.path(), 64, config)
+                .err()
+                .unwrap();
+            assert_eq!(
+                error.corrupt_reason(),
+                Some(crate::CorruptReason::HeadMarkerMissing),
+                "secure {secure}"
+            );
+            assert_eq!(all_names(dir.path()), before, "secure {secure}");
+            assert_eq!(
+                fs::read(dir.path().join(HEAD_NEXT_FILE)).unwrap(),
+                marker(80)
+            );
+        }
+    }
+
+    /// The start of segment 0 wiped by secure delete: refused as before,
+    /// with every file kept.
+    #[test]
+    fn test_a_stale_head_next_beside_head_tmp_after_a_wiped_start_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = stale_head_next(dir.path(), true, 48);
+        assert!(dir.path().join(segment_name(0)).exists());
+        let before = all_names(dir.path());
+        let error = crate::Wal::open_segmented_with(dir.path(), 64, config)
+            .err()
+            .unwrap();
+        assert!(matches!(error, WalError::Corruption { offset: 0, .. }));
+        assert_eq!(
+            error.corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
+        assert_eq!(all_names(dir.path()), before);
+    }
+
+    /// Segment 0 still whole: the log is read from its start, as the older
+    /// version read it, and nothing is deleted at the open. The next head
+    /// move ends with only `head`, also when it is first cut after removing
+    /// the stale `head.next`.
+    #[test]
+    fn test_a_stale_head_next_beside_head_tmp_with_segment_0_reads_from_0() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::WalConfig::new();
+        {
+            let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+            for i in 0..12u64 {
+                let _ = wal.append(&i.to_le_bytes()).unwrap();
+            }
+            wal.sync().unwrap();
+        }
+        fs::write(dir.path().join(HEAD_NEXT_FILE), marker(32)).unwrap();
+        fs::write(dir.path().join(HEAD_TMP_FILE), marker(48)).unwrap();
+
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        assert_eq!(wal.iter().unwrap().count(), 12);
+        // Nothing taken or deleted (the open writes only its synced mark).
+        assert!(!dir.path().join(HEAD_FILE).exists());
+        assert_eq!(
+            fs::read(dir.path().join(HEAD_NEXT_FILE)).unwrap(),
+            marker(32)
+        );
+        assert_eq!(
+            fs::read(dir.path().join(HEAD_TMP_FILE)).unwrap(),
+            marker(48)
+        );
+        assert!(dir.path().join(segment_name(0)).exists());
+
+        steps::stop_the_next_small_file_write_before_its_renames();
+        assert!(wal.truncate_before(crate::Lsn::new(16)).is_err());
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+        assert!(!dir.path().join(HEAD_FILE).exists());
+        drop(wal);
+
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        assert_eq!(wal.iter().unwrap().count(), 12);
+        let _ = wal.truncate_before(crate::Lsn::new(16)).unwrap();
+        drop(wal);
+        assert_eq!(read_head_file(dir.path()).unwrap(), Some(16));
+        assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
+        assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+        let wal = crate::Wal::open_segmented_with(dir.path(), 64, config).unwrap();
+        assert_eq!(wal.iter().unwrap().count(), 11);
+    }
+
+    /// The same rule for `meta`: a `meta.next` beside a `meta.tmp` with no
+    /// `meta` is not taken, and the size is checked from the segments as an
+    /// older version checked it.
+    #[test]
+    fn test_a_stale_meta_next_beside_meta_tmp_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(SegmentedStore::open(dir.path(), 16).unwrap());
+        fs::rename(dir.path().join(META_FILE), dir.path().join(META_NEXT_FILE)).unwrap();
+        fs::write(dir.path().join(META_TMP_FILE), [0xAB; 3]).unwrap();
+        // Without the rule the recorded 16 would refuse 32.
+        drop(SegmentedStore::open(dir.path(), 32).unwrap());
+        assert_eq!(read_meta_file(dir.path()).unwrap(), Some(32));
+        assert!(!dir.path().join(META_NEXT_FILE).exists());
+        assert!(!dir.path().join(META_TMP_FILE).exists());
+    }
+
+    /// The meta file of a new log stopped between its renames, with no
+    /// `meta` (a crash in the rename over it, or before the first one ever
+    /// landed): the next open takes `meta.next`, so another segment size is
+    /// still refused.
+    #[test]
+    fn test_a_lost_meta_name_is_taken_from_meta_next() {
+        let dir = tempfile::tempdir().unwrap();
+        steps::stop_the_next_small_file_write();
+        assert!(SegmentedStore::open(dir.path(), 16).is_err());
+        assert!(!dir.path().join(META_FILE).exists());
+        assert!(dir.path().join(META_NEXT_FILE).exists());
+
+        assert!(matches!(
+            SegmentedStore::open(dir.path(), 32),
+            Err(WalError::Corruption { offset: 0, .. })
+        ));
+        assert_eq!(read_meta_file(dir.path()).unwrap(), Some(16));
+        assert!(!dir.path().join(META_NEXT_FILE).exists());
+        drop(SegmentedStore::open(dir.path(), 16).unwrap());
     }
 
     #[test]
