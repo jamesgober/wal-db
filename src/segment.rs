@@ -27,7 +27,7 @@ use std::{
 
 use crate::{
     disk::{self as fs, File, OpenOptions},
-    error::{Result, WalError},
+    error::{HEAD_MARKER_DROPPED, HEAD_MARKER_WIPED, Result, WalError},
     store::{
         SyncedMark, WalStore, durable_sync, flush_dir_if_dirty, parent_dir, pread_fill, pwrite_all,
         pwrite_zeros, sync_dir,
@@ -208,6 +208,13 @@ impl SegmentedStore {
     /// - [`WalError::Corruption`] if the log was written with another segment
     ///   size, or if its first segments were dropped and the head marker that
     ///   says where it now starts is missing or damaged. Nothing is deleted.
+    ///   The second has the named reason
+    ///   [`CorruptReason::HeadMarkerMissing`](crate::CorruptReason::HeadMarkerMissing)
+    ///   ([`WalError::corrupt_reason`]).
+    ///
+    /// A crash between the two renames of a head move, where a rename over a
+    /// file is two steps, leaves the new marker as `head.next` and no `head`;
+    /// the open puts it in place (since 1.10). The same goes for `meta`.
     pub fn open(dir: impl AsRef<Path>, segment_size: u64) -> Result<Self> {
         if segment_size == 0 {
             return Err(WalError::io(
@@ -270,10 +277,7 @@ impl SegmentedStore {
             // No marker (or a damaged one) and segment 0 wiped at its start:
             // records were dropped, and where the log now starts is lost.
             None if lowest == 0 && !found.is_empty() && starts_wiped(&dir)? => {
-                return Err(WalError::corruption(
-                    0,
-                    "the log's start was wiped and its head marker is missing or damaged",
-                ));
+                return Err(WalError::corruption(0, HEAD_MARKER_WIPED));
             }
             // No marker (or a damaged one) and segment 0 still here: the whole
             // log is present and recovery reads it from the start.
@@ -281,7 +285,7 @@ impl SegmentedStore {
             None => {
                 return Err(WalError::corruption(
                     lowest.saturating_mul(segment_size),
-                    "the log's first segments were dropped and its head marker is missing or damaged",
+                    HEAD_MARKER_DROPPED,
                 ));
             }
         };
@@ -1375,9 +1379,18 @@ mod tests {
         );
 
         fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+        // The variant, offset and text are those of 1.9; the reason is named.
+        let error = SegmentedStore::open(dir.path(), 64).err().unwrap();
+        assert_eq!(
+            error.corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
         assert!(matches!(
-            SegmentedStore::open(dir.path(), 64),
-            Err(WalError::Corruption { .. })
+            error,
+            WalError::Corruption {
+                offset: 0,
+                reason: "the log's start was wiped and its head marker is missing or damaged",
+            }
         ));
     }
 
@@ -1775,6 +1788,128 @@ mod tests {
         assert_eq!(read_head_file(dir.path()).unwrap(), Some(48));
         assert!(!dir.path().join(HEAD_NEXT_FILE).exists());
         assert!(!dir.path().join(HEAD_TMP_FILE).exists());
+    }
+
+    /// A store over 16-byte segments with 64 bytes written and the first
+    /// two segments dropped (head 40).
+    fn prefix_dropped(dir: &Path) {
+        let store = SegmentedStore::open(dir, 16).unwrap();
+        store.write_at(0, &[0xAB; 64]).unwrap();
+        store.sync().unwrap();
+        assert_eq!(store.truncate_before(40).unwrap(), 40);
+        assert!(!dir.join(segment_name(1)).exists());
+    }
+
+    /// The refusal for a lost head marker keeps the variant, offset and text
+    /// it had in 1.9, and has the named reason.
+    #[test]
+    fn test_a_lost_head_marker_is_refused_as_in_1_9_with_a_named_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        fs::remove_file(dir.path().join(HEAD_FILE)).unwrap();
+
+        let error = SegmentedStore::open(dir.path(), 16).err().unwrap();
+        assert_eq!(
+            error.corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
+        assert!(matches!(
+            error,
+            WalError::Corruption {
+                offset: 32,
+                reason: "the log's first segments were dropped and its head marker is missing or damaged",
+            }
+        ));
+        assert_eq!(
+            error.to_string(),
+            "log corruption at byte offset 32: the log's first segments were dropped and its head marker is missing or damaged"
+        );
+        assert!(dir.path().join(segment_name(2)).exists());
+    }
+
+    /// A damaged marker is the same case once a prefix was dropped (the open
+    /// cannot tell where the log starts), and no case at all while segment 0
+    /// is there: the log is read from its start.
+    #[test]
+    fn test_a_damaged_head_marker_has_the_reason_only_once_a_prefix_was_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        fs::write(dir.path().join(HEAD_FILE), [0xAB; HEAD_FILE_LEN]).unwrap();
+        assert_eq!(
+            SegmentedStore::open(dir.path(), 16)
+                .err()
+                .unwrap()
+                .corrupt_reason(),
+            Some(crate::CorruptReason::HeadMarkerMissing)
+        );
+
+        let whole = tempfile::tempdir().unwrap();
+        {
+            let store = SegmentedStore::open(whole.path(), 16).unwrap();
+            store.write_at(0, &[0xAB; 64]).unwrap();
+            store.sync().unwrap();
+        }
+        fs::write(whole.path().join(HEAD_FILE), [0xAB; HEAD_FILE_LEN]).unwrap();
+        assert_eq!(
+            SegmentedStore::open(whole.path(), 16)
+                .unwrap()
+                .head()
+                .unwrap(),
+            0
+        );
+    }
+
+    /// A directory that does not exist, an empty one, and one whose head
+    /// marker was never written open as new or whole logs, with no error.
+    #[test]
+    fn test_a_missing_or_empty_log_is_no_lost_head_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let missing = root.path().join("not-there");
+        assert_eq!(
+            SegmentedStore::open(&missing, 16).unwrap().head().unwrap(),
+            0
+        );
+
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            SegmentedStore::open(empty.path(), 16)
+                .unwrap()
+                .head()
+                .unwrap(),
+            0
+        );
+        assert!(!empty.path().join(HEAD_FILE).exists());
+    }
+
+    /// Other refusals have no named reason, and no other variant has one.
+    #[test]
+    fn test_other_errors_have_no_named_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        prefix_dropped(dir.path());
+        let size = SegmentedStore::open(dir.path(), 32).err().unwrap();
+        assert!(matches!(size, WalError::Corruption { .. }));
+        assert_eq!(size.corrupt_reason(), None);
+
+        let gone = tempfile::tempdir().unwrap();
+        prefix_dropped(gone.path());
+        fs::remove_file(gone.path().join(segment_name(2))).unwrap();
+        let head = SegmentedStore::open(gone.path(), 16).err().unwrap();
+        assert!(matches!(head, WalError::Corruption { offset: 40, .. }));
+        assert_eq!(head.corrupt_reason(), None);
+
+        let other = WalError::Corruption {
+            offset: 0,
+            reason: "head marker",
+        };
+        assert_eq!(other.corrupt_reason(), None);
+        assert_eq!(
+            WalError::io("x", io::Error::other("y")).corrupt_reason(),
+            None
+        );
+        assert_eq!(
+            WalError::RecordTooLarge { len: 9, max: 8 }.corrupt_reason(),
+            None
+        );
     }
 
     /// The meta file of a new log stopped between its renames, with no
