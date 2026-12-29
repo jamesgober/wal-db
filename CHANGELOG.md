@@ -36,7 +36,8 @@ left refusing to open until a file was renamed by hand.
   open that finds `head.next` and no `head` puts it in place (not when a
   `head.tmp` is beside it, see below). The `meta` file goes the same way. While
   segment 0 was still there the open read the log from its start instead, and
-  the records the drop had removed came back; that no longer happens either. Present since 1.0 for `head` and since 1.4 for `meta`.
+  the records the drop had removed came back; that no longer happens either.
+  Present since 1.0 for `head` and since 1.4 for `meta`.
   - **Cost:** one more rename at each head move and when a log is made, and
     nothing on the append or sync path.
   - **If it happened:** a log refused with the reason below that has a
