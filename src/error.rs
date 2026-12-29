@@ -119,10 +119,13 @@ pub enum CorruptReason {
     /// and the head marker that says where the log now starts missing or
     /// failing its checksum. The open changed and deleted nothing.
     ///
-    /// **What it proves:** the directory holds a segmented log that has had
-    /// a prefix dropped, and where its first surviving record starts cannot
-    /// be read from the marker. The segments that are left still hold every
-    /// record past the old head, acknowledged ones included.
+    /// **What it proves:** the directory holds a segmented log whose first
+    /// segments are gone (or whose start was wiped), and where its first
+    /// surviving record starts cannot be read from the marker. Removing
+    /// segment files by hand gives the same refusal, so it does not prove
+    /// that every record past the old head is still there; wal-db itself
+    /// removes only segments below the head, so what is left normally holds
+    /// every record past it, acknowledged ones included.
     ///
     /// **What it does not prove:** that the log is empty, lost, or safe to
     /// replace. A caller must not take this as permission to recreate or

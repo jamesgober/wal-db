@@ -254,9 +254,15 @@ crash leaves the old marker or the new one, and possibly a stale `head.tmp` or
 
 Where a rename over a file is two steps (NTFS and FAT remove the old file
 first), a crash between them leaves no `head` and the new marker whole as
-`head.next`. An open that finds `head.next` and no `head` renames it to `head`
-first; with `head` present it leaves `head.next` alone, since the write that
-made it did not return. The same holds for `meta` and `meta.next`. (Since
+`head.next`. An open that finds `head.next`, no `head` and no `head.tmp` renames
+it to `head` first; with `head` present it leaves `head.next` alone, since the
+write that made it did not return. A writer does the same before it creates
+`head.tmp`, so it never leaves `head.tmp`, `head.next` and no `head` together.
+That state comes from an older version run on the log after such a crash: it
+ignores `head.next`, writes a newer marker through `head.tmp` straight over
+`head`, and a crash there leaves the newer marker in `head.tmp`. `head.next` is
+then stale and is not taken: the open goes on as below, as the older version
+would. The same holds for `meta`, `meta.tmp` and `meta.next`. (Since
 1.10. Before, the marker was renamed from `head.tmp` straight over `head`, and
 that crash left `head.tmp` whole and no `head`; the open below then refused a
 log that had had a prefix dropped. Renaming `head.tmp` to `head` opens it.)

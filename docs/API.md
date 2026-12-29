@@ -1578,7 +1578,7 @@ later, so a `match` needs a wildcard arm.
 
 | Reason | Meaning | What to do |
 |--------|---------|------------|
-| `HeadMarkerMissing` | A segmented log's open found its first records dropped (segments removed, or the start of segment 0 wiped by secure delete) and the `head` marker missing or failing its checksum. Nothing was changed or deleted. The segments left still hold every record past the old head. | Put the marker back: a log written by 1.9 or older that lost it to a crash during a head move on NTFS or FAT has it whole as `head.tmp`, to rename to `head`. Otherwise restore from a copy. **Do not recreate or clear the log**: that discards the records that are left. |
+| `HeadMarkerMissing` | A segmented log's open found its first records dropped (segments removed, or the start of segment 0 wiped by secure delete) and the `head` marker missing or failing its checksum. Nothing was changed or deleted. wal-db itself removes only segments below the head, so what is left normally holds every record past it. | Put the marker back: a log written by 1.9 or older that lost it to a crash during a head move on NTFS or FAT has it whole as `head.tmp`, to rename to `head`. Otherwise restore from a copy. **Do not recreate or clear the log**: that discards the records that are left. |
 
 ```rust
 use wal_db::{CorruptReason, SegmentedStore, WalError};
