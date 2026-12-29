@@ -59,6 +59,7 @@
   - [`Wal::with_store` / `Wal::with_store_and_config`](#walwith_store--walwith_store_and_config)
 - [Errors](#errors)
   - [`WalError`](#walerror)
+  - [`CorruptReason`](#corruptreason)
   - [`Result`](#result)
 - [The prelude](#the-prelude)
 - [On-disk format](#on-disk-format)
@@ -93,10 +94,10 @@ iterator-based and stops at the first torn or corrupt record.
 
 ```toml
 [dependencies]
-wal-db = "1.9"
+wal-db = "1.10"
 
 # Typed records via pack-io:
-wal-db = { version = "1.9", features = ["pack-io"] }
+wal-db = { version = "1.10", features = ["pack-io"] }
 ```
 
 The default feature set is empty; the crate is standard-library only.
@@ -1549,6 +1550,48 @@ if let Err(err) = wal_db::Wal::open(&missing) {
     if let Some(source) = err.source() {
         eprintln!("underlying cause: {source}");
     }
+}
+# Ok(())
+# }
+```
+
+### `CorruptReason`
+
+Source: `src/error.rs`. Since 1.10.
+
+```rust
+#[non_exhaustive]
+pub enum CorruptReason {
+    HeadMarkerMissing,
+}
+
+impl WalError {
+    pub fn corrupt_reason(&self) -> Option<CorruptReason>;
+}
+```
+
+A name for some `WalError::Corruption` refusals, so a caller can act on one
+without matching its text. The variant, offset and text of the error are the
+same as before 1.10. `corrupt_reason` returns `None` for every other error;
+`None` means no named reason, not no corruption. More reasons may be named
+later, so a `match` needs a wildcard arm.
+
+| Reason | Meaning | What to do |
+|--------|---------|------------|
+| `HeadMarkerMissing` | A segmented log's open found its first records dropped (segments removed, or the start of segment 0 wiped by secure delete) and the `head` marker missing or failing its checksum. Nothing was changed or deleted. The segments left still hold every record past the old head. | Put the marker back: a log written by 1.9 or older that lost it to a crash during a head move on NTFS or FAT has it whole as `head.tmp`, to rename to `head`. Otherwise restore from a copy. **Do not recreate or clear the log**: that discards the records that are left. |
+
+```rust
+use wal_db::{CorruptReason, SegmentedStore, WalError};
+
+# fn main() -> Result<(), wal_db::WalError> {
+# let dir = tempfile::tempdir().map_err(wal_db::WalError::from)?;
+match SegmentedStore::open(dir.path(), 1024 * 1024) {
+    Ok(_store) => {}
+    Err(error) if error.corrupt_reason() == Some(CorruptReason::HeadMarkerMissing) => {
+        // Keep the directory as it is, and put the marker back.
+        return Err(error);
+    }
+    Err(error) => return Err(error),
 }
 # Ok(())
 # }

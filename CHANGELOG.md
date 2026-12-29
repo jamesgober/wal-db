@@ -12,12 +12,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- The docs say when `OpenPolicy::CutUnsynced` is needed: mostly when several
-  threads append. The crash tests now tear a group on real ext4 and XFS.
-
 ### Fixed
 
 ### Security
+
+---
+
+## [1.10.0] - 2026-12-29
+
+A segmented log whose `head` or `meta` file was being replaced during a power
+cut on Windows now opens. Before, a log that had had a prefix dropped could be
+left refusing to open until a file was renamed by hand.
+
+### Fixed
+
+- **A crash while the head marker was replaced could leave a segmented log that
+  refused to open.** On NTFS and FAT a rename over an existing file is two steps:
+  the old file is removed, then the new one renamed. A crash between them during
+  `truncate_before` left no `head` file and the new marker whole as `head.tmp`.
+  Once the log's first segments had been dropped, the next open refused it with
+  `Corruption` (nothing was deleted). The marker now goes through a free name:
+  written to `head.tmp`, flushed, renamed to `head.next`, then over `head`. An
+  open that finds `head.next` and no `head` puts it in place. The `meta` file
+  goes the same way. While segment 0 was still there the open read the log from
+  its start instead, and the records the drop had removed came back; that no
+  longer happens either. Present since 1.0 for `head` and since 1.4 for `meta`.
+  - **Cost:** one more rename at each head move and when a log is made, and
+    nothing on the append or sync path.
+  - **If it happened:** a log refused with the reason below that has a
+    `head.tmp` and no `head` opens once `head.tmp` is renamed to `head`.
+  - **Going back** to 1.9 or older works. An older version ignores a
+    `head.next` or `meta.next` left beside the file.
+
+### Added
+
+- `CorruptReason` and `WalError::corrupt_reason`: a name for some `Corruption`
+  refusals. The first is `HeadMarkerMissing`, for an open that found the log's
+  first segments dropped (or the start wiped) and the head marker missing or
+  damaged. The error's variant, offset and text are unchanged; `None` means no
+  named reason, not no corruption. The docs say what the reason proves and that
+  it is no cause to recreate the log.
+
+### Changed
+
+- The docs say when `OpenPolicy::CutUnsynced` is needed: mostly when several
+  threads append. The crash tests now tear a group on real ext4 and XFS.
 
 ---
 
@@ -1102,7 +1141,8 @@ Initial scaffold and repository bootstrap. No WAL logic yet — this release est
 - `deny.toml` — cargo-deny license / advisory / source policy.
 - `.gitattributes` normalising line endings and excluding development paths from archives.
 
-[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/jamesgober/wal-db/compare/v1.10.0...HEAD
+[1.10.0]: https://github.com/jamesgober/wal-db/compare/v1.9.0...v1.10.0
 [1.9.0]: https://github.com/jamesgober/wal-db/compare/v1.8.2...v1.9.0
 [1.8.2]: https://github.com/jamesgober/wal-db/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/jamesgober/wal-db/compare/v1.8.0...v1.8.1
